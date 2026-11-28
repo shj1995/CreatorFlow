@@ -1,0 +1,31 @@
+{
+  "name": "creatorflow-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CreatorFlow (创流) — Local-first low-memory desktop & Chrome extension publishing workbench for Chinese video creators",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  },
+  "scripts": {
+    "dev:desktop": "pnpm --filter @creatorflow/desktop dev",
+    "dev:tauri": "pnpm --filter @creatorflow/desktop tauri dev",
+    "dev:ext": "pnpm --filter @creatorflow/extension dev",
+    "build:shared": "pnpm --filter @creatorflow/shared build",
+    "build:desktop": "pnpm --filter @creatorflow/shared build && pnpm --filter @creatorflow/desktop build",
+    "build:tauri": "pnpm --filter @creatorflow/shared build && pnpm --filter @creatorflow/desktop tauri build",
+    "build:server": "cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --bin creatorflow-server",
+    "build:mcp": "cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --bin creatorflow-mcp",
+    "build:ext": "pnpm --filter @creatorflow/shared build && pnpm --filter @creatorflow/extension build",
+    "build": "pnpm build:shared && pnpm --filter @creatorflow/desktop build && pnpm --filter @creatorflow/extension build",
+    "test": "pnpm -r --if-present test",
+    "test:shared": "pnpm --filter @creatorflow/shared test",
+    "test:ext": "pnpm --filter @creatorflow/extension test",
+    "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "typecheck": "pnpm -r --if-present typecheck"
+  }
+}

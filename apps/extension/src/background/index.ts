@@ -1,0 +1,995 @@
+import {
+  detectPlatformFromUrl,
+  PLATFORM_IDS,
+  PLATFORM_RULES,
+  type FillReport,
+  type FillStepResult,
+  type PlatformId,
+  type TagPlacement,
+} from "@creatorflow/shared";
+import {
+  checkApiHealth,
+  fetchLocalAppSettings,
+  getWorkById,
+  listWorks,
+  prepareFillAssets,
+  pushLocalCustomSelectors,
+  revealVideoInFinder,
+  saveFillLog,
+  updatePublishState,
+} from "../shared/api-gateway";
+import type {
+  ActiveTabInfo,
+  BackgroundRequest,
+  BroadcastEvent,
+  ContentRequest,
+} from "../shared/messages";
+import {
+  getExtensionSettings,
+  onExtensionSettingsChanged,
+  saveExtensionSettings,
+} from "../shared/storage";
+
+const SIDEPANEL_PATH = "sidepanel.html";
+
+const CREATOR_DOMAIN_MAP: Array<{ host: string; platform: PlatformId }> = [
+  { host: "member.bilibili.com", platform: "bilibili" },
+  { host: "creator.douyin.com", platform: "douyin" },
+  { host: "creator.xiaohongshu.com", platform: "xiaohongshu" },
+  { host: "channels.weixin.qq.com", platform: "channels" },
+  { host: "cp.kuaishou.com", platform: "kuaishou" },
+];
+
+function detectPlatformLoose(url: string | undefined): {
+  platform: PlatformId | null;
+  isUploadPage: boolean;
+} {
+  if (!url) return { platform: null, isUploadPage: false };
+  const strict = detectPlatformFromUrl(url);
+  if (strict) {
+    return { platform: strict, isUploadPage: true };
+  }
+  try {
+    const parsed = new URL(url);
+    const match = CREATOR_DOMAIN_MAP.find((item) => parsed.hostname === item.host);
+    if (match) {
+      return { platform: match.platform, isUploadPage: false };
+    }
+  } catch {
+    // ignore malformed URLs (chrome://, about:, etc.)
+  }
+  return { platform: null, isUploadPage: false };
+}
+
+async function updateBadgeForTab(
+  tabId: number,
+  url?: string,
+  autoHide?: boolean,
+): Promise<void> {
+  const { platform } = detectPlatformLoose(url);
+  try {
+    if (platform) {
+      const rule = PLATFORM_RULES[platform];
+      await chrome.action.setBadgeText({ tabId, text: rule.badgeChar });
+      await chrome.action.setBadgeBackgroundColor({ tabId, color: rule.color });
+      if (chrome.action.setBadgeTextColor) {
+        await chrome.action.setBadgeTextColor({ tabId, color: "#FFFFFF" });
+      }
+      await chrome.action.setTitle({
+        tabId,
+        title: `打开 CreatorFlow 创流侧边栏（${rule.shortName}）`,
+      });
+    } else {
+      await chrome.action.setBadgeText({ tabId, text: "" });
+      const shouldAutoHide =
+        autoHide !== undefined ? autoHide : (await getExtensionSettings()).autoHideSidePanel;
+      await chrome.action.setTitle({
+        tabId,
+        title: shouldAutoHide
+          ? "CreatorFlow 创流（仅在 B站/抖音/小红书/视频号/快手 创作页面显示侧边栏）"
+          : "打开 CreatorFlow 创流侧边栏",
+      });
+    }
+  } catch {
+    // Tab may have closed while updating badge
+  }
+}
+
+async function syncSidePanelForTab(
+  tabId: number,
+  url?: string,
+  autoHide?: boolean,
+): Promise<void> {
+  if (!chrome.sidePanel?.setOptions) return;
+  const shouldAutoHide =
+    autoHide !== undefined ? autoHide : (await getExtensionSettings()).autoHideSidePanel;
+  const { platform } = detectPlatformLoose(url);
+
+  try {
+    if (!shouldAutoHide || platform) {
+      await chrome.sidePanel.setOptions({
+        tabId,
+        path: SIDEPANEL_PATH,
+        enabled: true,
+      });
+    } else {
+      await chrome.sidePanel.setOptions({
+        tabId,
+        enabled: false,
+      });
+    }
+  } catch {
+    // Tab may have closed or be a restricted internal page
+  }
+}
+
+async function syncAllTabsSidePanel(autoHide?: boolean): Promise<void> {
+  if (!chrome.sidePanel?.setOptions) return;
+  const shouldAutoHide =
+    autoHide !== undefined ? autoHide : (await getExtensionSettings()).autoHideSidePanel;
+
+  try {
+    // When autoHide is on, disable the global fallback panel so non-creator tabs hide it cleanly;
+    // when autoHide is off, enable the global panel across all sites.
+    if (shouldAutoHide) {
+      await chrome.sidePanel.setOptions({ enabled: false });
+    } else {
+      await chrome.sidePanel.setOptions({
+        path: SIDEPANEL_PATH,
+        enabled: true,
+      });
+    }
+  } catch {
+    // Ignore on Chrome builds lacking global setOptions
+  }
+
+  try {
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(
+      tabs
+        .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === "number")
+        .map(async (tab) => {
+          const url = tab.url ?? tab.pendingUrl;
+          await Promise.all([
+            updateBadgeForTab(tab.id, url, shouldAutoHide),
+            syncSidePanelForTab(tab.id, url, shouldAutoHide),
+          ]);
+        }),
+    );
+  } catch {
+    // Ignore tab query errors
+  }
+}
+
+function broadcastEvent(event: BroadcastEvent): void {
+  chrome.runtime.sendMessage(event).catch(() => {
+    // Expected when Side Panel is closed
+  });
+}
+
+async function sendToTabWithInjection<TResponse>(
+  tabId: number,
+  message: ContentRequest,
+): Promise<TResponse> {
+  try {
+    return (await chrome.tabs.sendMessage(tabId, message)) as TResponse;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes("Receiving end does not exist") ||
+      msg.includes("Could not establish connection")
+    ) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["content.js"],
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      return (await chrome.tabs.sendMessage(tabId, message)) as TResponse;
+    }
+    throw err;
+  }
+}
+
+async function inspectActiveTab(): Promise<ActiveTabInfo> {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tab?.id) {
+    return {
+      tabId: null,
+      url: "",
+      title: "",
+      platform: null,
+      isUploadPage: false,
+      contentScriptReady: false,
+    };
+  }
+
+  const url = tab.url ?? "";
+  const title = tab.title ?? "";
+  const { platform, isUploadPage } = detectPlatformLoose(url);
+  let contentScriptReady = false;
+  let resolvedPlatform = platform;
+
+  if (platform) {
+    try {
+      const ping = await sendToTabWithInjection<{
+        platform: PlatformId | null;
+        url: string;
+        title: string;
+      }>(tab.id, { type: "PING_PLATFORM" });
+      contentScriptReady = true;
+      if (ping?.platform) {
+        resolvedPlatform = ping.platform;
+      }
+    } catch {
+      contentScriptReady = false;
+    }
+  }
+
+  return {
+    tabId: tab.id,
+    url,
+    title,
+    platform: resolvedPlatform,
+    isUploadPage,
+    contentScriptReady,
+  };
+}
+
+// Configure Side Panel to open directly when clicking toolbar icon, and enforce per-site auto-hide
+async function initSidePanelBehavior(): Promise<void> {
+  try {
+    if (chrome.sidePanel?.setPanelBehavior) {
+      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    }
+  } catch {
+    // Ignore on Chrome builds lacking setPanelBehavior
+  }
+  await syncAllTabsSidePanel();
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  void initSidePanelBehavior();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void initSidePanelBehavior();
+});
+
+// Ensure existing tabs are synced even after service worker restarts
+void initSidePanelBehavior();
+
+// Re-sync all open tabs immediately if the user toggles autoHideSidePanel in Options
+onExtensionSettingsChanged((next) => {
+  void syncAllTabsSidePanel(next.autoHideSidePanel);
+});
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (typeof tab.id !== "number") return;
+  const url = tab.url ?? tab.pendingUrl;
+  void updateBadgeForTab(tab.id, url);
+  void syncSidePanelForTab(tab.id, url);
+});
+
+// Event-driven active tab tracking, per-site Side Panel auto-hide & toolbar badge updates (zero polling)
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const url = tab.url ?? tab.pendingUrl;
+    await Promise.all([updateBadgeForTab(tabId, url), syncSidePanelForTab(tabId, url)]);
+    const { platform, isUploadPage } = detectPlatformLoose(url);
+    broadcastEvent({
+      type: "ACTIVE_TAB_CHANGED",
+      tab: {
+        tabId,
+        url: url ?? "",
+        title: tab.title ?? "",
+        platform,
+        isUploadPage,
+        contentScriptReady: Boolean(platform),
+      },
+    });
+  } catch {
+    // Ignore closed tabs
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (!changeInfo.url && changeInfo.status !== "complete") return;
+  const url = changeInfo.url ?? tab.url ?? tab.pendingUrl;
+  await Promise.all([updateBadgeForTab(tabId, url), syncSidePanelForTab(tabId, url)]);
+  if (tab.active) {
+    const { platform, isUploadPage } = detectPlatformLoose(url);
+    broadcastEvent({
+      type: "ACTIVE_TAB_CHANGED",
+      tab: {
+        tabId,
+        url: url ?? "",
+        title: tab.title ?? "",
+        platform,
+        isUploadPage,
+        contentScriptReady: Boolean(platform),
+      },
+    });
+  }
+});
+
+// Event-driven Side Panel heartbeat + optional Local WS presence:
+// ONLY active while Side Panel is open -> zero timers / zero WebSockets / zero idle RAM when closed!
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "sidepanel-heartbeat") return;
+
+  let ws: WebSocket | null = null;
+  let closed = false;
+  const clientId = `ext-${Date.now().toString(36)}`;
+
+  const closeWs = () => {
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
+    }
+  };
+
+  const sendWsHeartbeat = async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      const tab = await inspectActiveTab();
+      ws.send(
+        JSON.stringify({
+          type: "extension.heartbeat",
+          timestamp: new Date().toISOString(),
+          payload: {
+            clientId,
+            platform: tab.platform,
+            url: tab.url,
+          },
+        }),
+      );
+    } catch {
+      // ignore transient send errors
+    }
+  };
+
+  const ensureLocalWs = (localApiUrl: string, localApiKey: string) => {
+    if (closed || typeof WebSocket === "undefined") return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    try {
+      const wsBase = localApiUrl.trim().replace(/\/+$/, "").replace(/^http/i, "ws");
+      const wsUrl = localApiKey.trim()
+        ? `${wsBase}/ws?token=${encodeURIComponent(localApiKey.trim())}`
+        : `${wsBase}/ws`;
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
+
+      socket.onopen = () => {
+        void sendWsHeartbeat();
+      };
+      socket.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as { type?: string };
+          if (
+            parsed.type === "work.created" ||
+            parsed.type === "work.updated" ||
+            parsed.type === "work.deleted" ||
+            parsed.type === "publish.updated"
+          ) {
+            broadcastEvent({ type: "REMOTE_DATA_CHANGED", eventType: parsed.type });
+          }
+        } catch {
+          // ignore non-JSON frames
+        }
+      };
+      socket.onerror = () => {
+        closeWs();
+      };
+      socket.onclose = () => {
+        if (ws === socket) ws = null;
+      };
+    } catch {
+      ws = null;
+    }
+  };
+
+  const pingNow = async () => {
+    if (closed) return;
+    const settings = await getExtensionSettings();
+    const result = await checkApiHealth(settings);
+    broadcastEvent({ type: "HEALTH_STATUS_UPDATE", result });
+
+    if (settings.mode === "local" && result.ok) {
+      ensureLocalWs(settings.localApiUrl, settings.localApiKey);
+      await sendWsHeartbeat();
+    } else {
+      closeWs();
+    }
+  };
+
+  void pingNow();
+  const timer = setInterval(() => {
+    void pingNow();
+  }, 15_000);
+
+  port.onDisconnect.addListener(() => {
+    closed = true;
+    clearInterval(timer);
+    closeWs();
+  });
+});
+
+interface BilibiliChapterFrameResult {
+  matched: boolean;
+  ok: boolean;
+  saved: boolean;
+  unchanged: boolean;
+  chapterCount: number;
+  errorMessage?: string;
+}
+
+/**
+ * Self-contained script injected via chrome.scripting.executeScript(allFrames: true)
+ * into Bilibili's cross-origin chapter editor iframe:
+ * https://www.bilibili.com/web/player/index.html?source_type=editor&scene=chapter...
+ */
+async function bilibiliChapterIframeWorker(
+  chaptersText: string,
+  expectedCount: number,
+): Promise<BilibiliChapterFrameResult | null> {
+  if (
+    !location.href.includes("/web/player/index.html") ||
+    !location.search.includes("scene=chapter")
+  ) {
+    return null;
+  }
+
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  const waitFor = async <T extends Element>(
+    selector: string,
+    timeoutMs: number,
+  ): Promise<T | null> => {
+    const start = Date.now();
+    while (Date.now() - start <= timeoutMs) {
+      const el = document.querySelector<T>(selector);
+      if (el) return el;
+      await sleep(80);
+    }
+    return null;
+  };
+
+  // 1. Wait for Vue chapter manager UI to boot
+  const textEditorBtn = await waitFor<HTMLElement>(".chapter-manager-text-editor-btn", 6000);
+  if (!textEditorBtn) {
+    return {
+      matched: true,
+      ok: false,
+      saved: false,
+      unchanged: false,
+      chapterCount: 0,
+      errorMessage: "章节编辑器 iframe 未加载出「章节文本编辑器」按钮",
+    };
+  }
+
+  // 2. Open bulk text editor modal ("章节文本编辑器")
+  let textarea = document.querySelector<HTMLTextAreaElement>("textarea.text-area");
+  if (!textarea) {
+    textEditorBtn.click();
+    textarea = await waitFor<HTMLTextAreaElement>("textarea.text-area", 2500);
+  }
+  if (!textarea) {
+    return {
+      matched: true,
+      ok: false,
+      saved: false,
+      unchanged: false,
+      chapterCount: 0,
+      errorMessage: "点击「章节文本编辑器」后未出现文本框",
+    };
+  }
+
+  // 3. Inject formatted chapter lines via native prototype setter
+  textarea.focus();
+  const protoDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+  if (protoDesc?.set) {
+    protoDesc.set.call(textarea, chaptersText);
+  } else {
+    textarea.value = chaptersText;
+  }
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  textarea.dispatchEvent(new Event("change", { bubbles: true }));
+  await sleep(220);
+
+  // 4. Click "转换成章节列表"
+  const convertBtn = document.querySelector<HTMLButtonElement>("button.save-button");
+  if (!convertBtn) {
+    return {
+      matched: true,
+      ok: false,
+      saved: false,
+      unchanged: false,
+      chapterCount: 0,
+      errorMessage: "未找到「转换成章节列表」按钮",
+    };
+  }
+  convertBtn.click();
+
+  // 5. Wait for conversion to succeed (textarea closes) or validation error to appear
+  const convertDeadline = Date.now() + 2500;
+  let lastError = "";
+  while (Date.now() < convertDeadline) {
+    await sleep(100);
+    const errEl = document.querySelector<HTMLElement>(".error-message, .bili-message.error");
+    if (errEl && (errEl.textContent || "").trim()) {
+      lastError = (errEl.textContent || "").trim();
+    }
+    if (!document.querySelector("textarea.text-area")) {
+      lastError = "";
+      break;
+    }
+  }
+
+  if (document.querySelector("textarea.text-area")) {
+    const errText =
+      lastError ||
+      (document.querySelector(".error-message")?.textContent ?? "").trim() ||
+      "章节文本格式未通过 B站校验";
+    document.querySelector<HTMLButtonElement>("button.close-button")?.click();
+    return {
+      matched: true,
+      ok: false,
+      saved: false,
+      unchanged: false,
+      chapterCount: 0,
+      errorMessage: errText,
+    };
+  }
+
+  await sleep(250);
+
+  // 6. Read actual chapter count and check "保存" button state
+  const countText = (document.querySelector(".chapter-manager-chapter-count")?.textContent ?? "").trim();
+  const countMatch = countText.match(/(\d+)/);
+  const chapterCount = countMatch ? Number.parseInt(countMatch[1], 10) : expectedCount;
+
+  const saveBtn = await waitFor<HTMLButtonElement>("button.chapter-manager-save-btn", 1500);
+  if (!saveBtn) {
+    return {
+      matched: true,
+      ok: false,
+      saved: false,
+      unchanged: false,
+      chapterCount,
+      errorMessage: "章节已转换但未找到「保存」按钮",
+    };
+  }
+
+  const isDisabled =
+    saveBtn.disabled ||
+    saveBtn.getAttribute("aria-disabled") === "true" ||
+    saveBtn.classList.contains("is-disabled") ||
+    saveBtn.classList.contains("disabled");
+
+  if (isDisabled) {
+    return {
+      matched: true,
+      ok: true,
+      saved: true,
+      unchanged: true,
+      chapterCount,
+    };
+  }
+
+  // Trigger 保存 asynchronously right after returning so parent closing the iframe
+  // cannot abort chrome.scripting.executeScript's return channel.
+  window.setTimeout(() => {
+    saveBtn.click();
+  }, 40);
+
+  return {
+    matched: true,
+    ok: true,
+    saved: true,
+    unchanged: false,
+    chapterCount,
+  };
+}
+
+async function handleMessage(
+  request: BackgroundRequest,
+  sender?: chrome.runtime.MessageSender,
+): Promise<unknown> {
+  switch (request.type) {
+    case "BG_HEALTH_CHECK": {
+      const settings = await getExtensionSettings();
+      return checkApiHealth(settings);
+    }
+
+    case "BG_TEST_CONNECTION": {
+      return checkApiHealth(request.settings);
+    }
+
+    case "BG_LIST_WORKS": {
+      try {
+        const settings = await getExtensionSettings();
+        const data = await listWorks(settings, request.params);
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_GET_WORK": {
+      try {
+        const settings = await getExtensionSettings();
+        const data = await getWorkById(settings, request.id);
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_MARK_PUBLISHED": {
+      try {
+        const settings = await getExtensionSettings();
+        const data = await updatePublishState(
+          settings,
+          request.workId,
+          request.platform,
+          request.input,
+        );
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_SAVE_FILL_LOG": {
+      try {
+        const settings = await getExtensionSettings();
+        await saveFillLog(settings, request.report);
+        return { ok: true, data: { saved: true } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_REVEAL_VIDEO": {
+      try {
+        const settings = await getExtensionSettings();
+        const data = await revealVideoInFinder(settings, request.path);
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_OPEN_PENDING_PLATFORMS": {
+      try {
+        const targetPlatforms =
+          request.platforms ??
+          PLATFORM_IDS.filter((p) => request.work.publishStates[p]?.status !== "published");
+        const opened: PlatformId[] = [];
+        const urls: string[] = [];
+        for (const platform of targetPlatforms) {
+          const url = PLATFORM_RULES[platform].uploadUrl;
+          const created = await chrome.tabs.create({ url, active: false });
+          if (typeof created.id === "number") {
+            void syncSidePanelForTab(created.id, url);
+          }
+          opened.push(platform);
+          urls.push(url);
+        }
+        return { ok: true, data: { opened, urls } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_OPEN_URL": {
+      try {
+        const tab = await chrome.tabs.create({ url: request.url, active: true });
+        if (typeof tab.id === "number") {
+          void syncSidePanelForTab(tab.id, request.url);
+        }
+        return { ok: true, data: { tabId: tab.id } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_PING_ACTIVE_TAB": {
+      return inspectActiveTab();
+    }
+
+    case "BG_DIAGNOSE_ACTIVE_TAB": {
+      try {
+        const res = await sendToTabWithInjection<
+          { ok: true; data: unknown } | { ok: false; error: string }
+        >(request.tabId, { type: "DIAGNOSE_PAGE" });
+        return res;
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_CAPTURE_TAB_URL": {
+      try {
+        const res = await sendToTabWithInjection<
+          { ok: true; url: string; title: string } | { ok: false; error: string }
+        >(request.tabId, { type: "CAPTURE_CURRENT_URL" });
+        if (res.ok) {
+          return { ok: true, data: { url: res.url, title: res.title } };
+        }
+      } catch {
+        // Fallback to chrome.tabs.get
+      }
+      try {
+        const tab = await chrome.tabs.get(request.tabId);
+        return { ok: true, data: { url: tab.url ?? "", title: tab.title ?? "" } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_SYNC_LOCAL_SELECTORS": {
+      try {
+        const settings = await getExtensionSettings();
+        const remoteSettings = await fetchLocalAppSettings(settings);
+        const remoteSelectors = remoteSettings?.customSelectors ?? {};
+        const merged = { ...settings.customSelectors };
+        for (const p of PLATFORM_IDS) {
+          if (remoteSelectors[p]) {
+            merged[p] = {
+              ...(remoteSelectors[p] ?? {}),
+              ...(settings.customSelectors[p] ?? {}),
+            };
+          }
+        }
+
+        const remoteTagPlacement = remoteSettings?.publishingDefaults?.tagPlacement;
+        const shouldAdoptTagPlacement =
+          Boolean(remoteTagPlacement) &&
+          (request.forceApplyDefaults || !settings.tagPlacementOverridden);
+
+        await saveExtensionSettings({
+          customSelectors: merged,
+          ...(shouldAdoptTagPlacement && remoteTagPlacement
+            ? {
+                fillOptions: {
+                  ...settings.fillOptions,
+                  tagPlacement: remoteTagPlacement,
+                },
+                tagPlacementOverridden: false,
+              }
+            : {}),
+        });
+
+        return {
+          ok: true,
+          data: {
+            customSelectors: merged,
+            publishingDefaults: remoteSettings?.publishingDefaults,
+          },
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_PUSH_LOCAL_SELECTORS": {
+      try {
+        const settings = await getExtensionSettings();
+        if (settings.mode !== "local") {
+          return { ok: true, data: { synced: false } };
+        }
+        await pushLocalCustomSelectors(settings, request.customSelectors);
+        return { ok: true, data: { synced: true } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_TRIGGER_FILL": {
+      try {
+        const settings = await getExtensionSettings();
+        const assets = await prepareFillAssets(settings, request.work, request.platform, {
+          uploadCover: request.options.uploadCover,
+          uploadVideoSmallOnly: request.options.uploadVideoSmallOnly,
+        });
+
+        // Merge local desktop custom selectors & publishing defaults (if reachable) under extension overrides
+        let mergedPlatformSelectors: Record<string, string> = {
+          ...(settings.customSelectors[request.platform] ?? {}),
+        };
+        let desktopTagPlacement: TagPlacement | undefined;
+        if (settings.mode === "local") {
+          try {
+            const remoteAppSettings = await fetchLocalAppSettings(settings);
+            const remoteSelectors = remoteAppSettings?.customSelectors;
+            if (remoteSelectors?.[request.platform]) {
+              mergedPlatformSelectors = {
+                ...remoteSelectors[request.platform],
+                ...mergedPlatformSelectors,
+              };
+            }
+            desktopTagPlacement = remoteAppSettings?.publishingDefaults?.tagPlacement;
+          } catch {
+            // Non-fatal: continue with extension storage overrides
+          }
+        }
+
+        const effectiveOptions = {
+          ...request.options,
+          tagPlacement:
+            (settings.tagPlacementOverridden
+              ? request.options.tagPlacement
+              : (desktopTagPlacement ?? request.options.tagPlacement)) ?? "append_newline",
+        };
+
+        const response = await sendToTabWithInjection<
+          { ok: true; report: FillReport } | { ok: false; error: string }
+        >(request.tabId, {
+          type: "EXECUTE_FILL",
+          runId: request.runId,
+          work: request.work,
+          platform: request.platform,
+          options: effectiveOptions,
+          coverAsset: assets.coverAsset,
+          fourByThreeCoverAsset: assets.fourByThreeCoverAsset,
+          landscapeCoverAsset: assets.landscapeCoverAsset,
+          portraitCoverAsset: assets.portraitCoverAsset,
+          videoAsset: assets.videoAsset,
+          customSelectors: mergedPlatformSelectors,
+        });
+
+        if (!response.ok) {
+          return { ok: false, error: response.error };
+        }
+
+        // Persist fill status & report back to Local API (non-fatal if API temporarily unavailable)
+        const report = response.report;
+        const currentState = request.work.publishStates[request.platform];
+        const nextStatus =
+          currentState?.status === "published"
+            ? "published"
+            : report.errorCount > 0 && report.successCount === 0
+              ? "failed"
+              : "filled";
+        const firstError = report.steps.find((s) => s.status === "error")?.message ?? null;
+
+        try {
+          await updatePublishState(settings, request.work.id, request.platform, {
+            status: nextStatus,
+            lastFilledAt: report.finishedAt,
+            lastError: firstError,
+            fillReport: report,
+          });
+        } catch {
+          // Best-effort writeback
+        }
+
+        return { ok: true, data: { report, warnings: assets.warnings } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_UPLOAD_VIDEO": {
+      try {
+        const settings = await getExtensionSettings();
+        const assets = await prepareFillAssets(settings, request.work, request.platform, {
+          uploadCover: false,
+          uploadVideoSmallOnly: true,
+        });
+
+        let mergedPlatformSelectors: Record<string, string> = {
+          ...(settings.customSelectors[request.platform] ?? {}),
+        };
+        if (settings.mode === "local") {
+          try {
+            const remoteAppSettings = await fetchLocalAppSettings(settings);
+            const remoteSelectors = remoteAppSettings?.customSelectors;
+            if (remoteSelectors?.[request.platform]) {
+              mergedPlatformSelectors = {
+                ...remoteSelectors[request.platform],
+                ...mergedPlatformSelectors,
+              };
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        const response = await sendToTabWithInjection<
+          { ok: true; step: FillStepResult } | { ok: false; error: string }
+        >(request.tabId, {
+          type: "EXECUTE_UPLOAD_VIDEO",
+          work: request.work,
+          platform: request.platform,
+          videoAsset: assets.videoAsset,
+          customSelectors: mergedPlatformSelectors,
+        });
+
+        if (!response.ok) {
+          return { ok: false, error: response.error };
+        }
+
+        return { ok: true, data: { step: response.step, warnings: assets.warnings } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_FILL_BILIBILI_CHAPTERS": {
+      try {
+        const tabId = sender?.tab?.id;
+        if (!tabId) {
+          return { ok: false, error: "无法定位当前 B站标签页 ID" };
+        }
+
+        // Retry briefly while cross-origin www.bilibili.com/web/player iframe mounts
+        let matchedResult: BilibiliChapterFrameResult | null = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const results = await chrome.scripting.executeScript({
+            target: { tabId, allFrames: true },
+            func: bilibiliChapterIframeWorker,
+            args: [request.chaptersText, request.expectedCount],
+          });
+          for (const frame of results) {
+            const val = frame.result as BilibiliChapterFrameResult | null | undefined;
+            if (val && val.matched) {
+              matchedResult = val;
+              break;
+            }
+          }
+          if (matchedResult) break;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+
+        if (!matchedResult) {
+          return {
+            ok: false,
+            error: "未检测到 B站章节编辑器 iframe（www.bilibili.com/web/player）",
+          };
+        }
+
+        if (!matchedResult.ok) {
+          return {
+            ok: false,
+            error: matchedResult.errorMessage ?? "B站章节填充失败",
+          };
+        }
+
+        return {
+          ok: true,
+          data: {
+            saved: matchedResult.saved,
+            unchanged: matchedResult.unchanged,
+            chapterCount: matchedResult.chapterCount,
+          },
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    default:
+      return { ok: false, error: "未知的消息类型" };
+  }
+}
+
+chrome.runtime.onMessage.addListener((message: BackgroundRequest, sender, sendResponse) => {
+  if (!message || typeof message.type !== "string" || !message.type.startsWith("BG_")) {
+    return false;
+  }
+  handleMessage(message, sender)
+    .then((result) => sendResponse(result))
+    .catch((err) => {
+      sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    });
+  return true;
+});

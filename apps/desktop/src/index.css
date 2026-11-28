@@ -1,0 +1,125 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas-rgb: 250 250 250;
+  --bg-sidebar-rgb: 243 244 246;
+  --bg-surface-rgb: 255 255 255;
+  --bg-elevated-rgb: 255 255 255;
+  --bg-subtle-rgb: 241 243 246;
+  --border-line: rgba(15, 23, 42, 0.085);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --text-primary-rgb: 17 24 39;
+  --text-secondary-rgb: 75 85 99;
+  --text-muted-rgb: 139 149 165;
+  --accent-rgb: 85 88 230;
+  --accent-hover-rgb: 69 72 214;
+  --accent-soft: rgba(85, 88, 230, 0.12);
+}
+
+.dark {
+  --bg-canvas-rgb: 13 14 17;
+  --bg-sidebar-rgb: 17 19 24;
+  --bg-surface-rgb: 22 24 31;
+  --bg-elevated-rgb: 28 31 40;
+  --bg-subtle-rgb: 30 33 43;
+  --border-line: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary-rgb: 243 244 246;
+  --text-secondary-rgb: 161 168 184;
+  --text-muted-rgb: 107 114 128;
+  --accent-rgb: 108 114 255;
+  --accent-hover-rgb: 125 131 255;
+  --accent-soft: rgba(108, 114, 255, 0.16);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+
+  * {
+    border-color: var(--border-line);
+  }
+}
+
+/* Refined macOS-style thin scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 134, 148, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 134, 148, 0.45);
+}
+
+@layer components {
+  .cf-card {
+    @apply rounded-xl bg-surface border border-line shadow-sm;
+  }
+
+  .cf-input {
+    @apply w-full rounded-lg border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink placeholder:text-ink-muted transition-colors duration-150 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20;
+  }
+
+  .cf-textarea {
+    @apply w-full rounded-lg border border-line bg-canvas px-3 py-2 text-[13px] leading-relaxed text-ink placeholder:text-ink-muted transition-colors duration-150 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20;
+  }
+
+  .cf-select {
+    @apply rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[13px] text-ink transition-colors duration-150 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20;
+  }
+
+  .cf-btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-all duration-150 disabled:opacity-45 disabled:pointer-events-none select-none;
+  }
+
+  .cf-btn-primary {
+    @apply cf-btn bg-accent text-white hover:bg-accent-hover shadow-sm active:scale-[0.985];
+  }
+
+  .cf-btn-secondary {
+    @apply cf-btn border border-line bg-surface text-ink hover:bg-subtle active:scale-[0.985];
+  }
+
+  .cf-btn-ghost {
+    @apply cf-btn text-ink-secondary hover:bg-subtle hover:text-ink active:scale-[0.985];
+  }
+
+  .cf-btn-danger {
+    @apply cf-btn border border-red-500/25 bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 active:scale-[0.985];
+  }
+
+  .cf-label {
+    @apply block text-[12px] font-medium text-ink-secondary mb-1;
+  }
+}
+
+@keyframes cfFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cf-fade-in {
+  animation: cfFadeIn 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}

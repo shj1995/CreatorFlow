@@ -1,0 +1,57 @@
+[package]
+name = "creatorflow"
+version = "0.1.0"
+description = "CreatorFlow (创流) — Local desktop studio & HTTP/WS API server for multi-platform Chinese video creators"
+authors = ["CreatorFlow Team"]
+edition = "2021"
+rust-version = "1.78"
+
+[lib]
+name = "creatorflow_lib"
+crate-type = ["lib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "creatorflow"
+path = "src/main.rs"
+
+[[bin]]
+name = "creatorflow-server"
+path = "src/bin/server.rs"
+
+[[bin]]
+name = "creatorflow-mcp"
+path = "src/bin/mcp.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = { version = "0.8", features = ["ws", "multipart"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std", "process", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tokio-tungstenite = "0.26"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
