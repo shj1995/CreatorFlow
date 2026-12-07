@@ -1,10 +1,11 @@
-# Builds the CreatorFlow desktop app for Windows (x64) and macOS (Apple Silicon and Intel DMGs).
+# Builds CreatorFlow for Windows (x64), macOS (Apple Silicon + Intel DMGs) and packages the
+# Chrome extension as a zip.
 #
-# - Push to main / manual run: builds and uploads the installers as workflow artifacts
+# - Push to main / manual run: builds everything and uploads it as workflow artifacts
 #   (Actions run page -> "Artifacts" at the bottom).
-# - Push a tag like `v0.2.0`: also creates a DRAFT GitHub Release with the installers attached.
-#   Publish it from the Releases page once you have checked it.
-name: Build Desktop (Windows & macOS)
+# - Push a tag like `v0.2.0`: after all builds succeed, publishes a GitHub Release with every
+#   installer + the extension zip attached (notes from .github/release-notes.md).
+name: Build & Release
 
 on:
   push:
@@ -13,11 +14,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-desktop-${{ github.ref }}
+  group: build-release-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: write # needed to create the draft release on tag pushes
+  contents: read
 
 jobs:
   build:
@@ -86,23 +87,13 @@ jobs:
         run: pnpm build:shared
 
       - name: Build Tauri app
-        id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: ${{ matrix.rustflags }}
         with:
           projectPath: apps/desktop
           tauriScript: pnpm tauri
           args: ${{ matrix.tauri-args }}
-          # Only tag pushes (v*) create a draft release; other runs just build.
-          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/v') && format('CreatorFlow {0}', github.ref_name) || '' }}
-          releaseBody: |
-            Windows：下载 `*-setup.exe`（推荐）或 `*.msi` 安装。未做代码签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
-            macOS：Apple 芯片（M1/M2/M3…）下载 `*_aarch64.dmg`，Intel 芯片下载 `*_x64.dmg`。未做 Apple 公证，首次打开请右键 →「打开」，或在「系统设置 → 隐私与安全性」中点「仍要打开」。
-          releaseDraft: true
-          prerelease: false
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
@@ -111,3 +102,72 @@ jobs:
           path: ${{ matrix.bundle-paths }}
           if-no-files-found: error
           retention-days: 14
+
+  extension:
+    name: Chrome extension
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build extension
+        run: pnpm build:ext
+
+      - name: Zip extension
+        run: |
+          VERSION=$(node -p "require('./apps/extension/dist/manifest.json').version")
+          mkdir -p out
+          (cd apps/extension/dist && zip -qr "$GITHUB_WORKSPACE/out/CreatorFlow-extension-v${VERSION}.zip" .)
+          ls -la out
+
+      - name: Upload extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: CreatorFlow-extension
+          path: out/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, extension]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mapfile -t FILES < <(find artifacts -type f \( -name '*.dmg' -o -name '*-setup.exe' -o -name '*.msi' -o -name '*.zip' \) | sort)
+          printf '%s\n' "${FILES[@]}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "CreatorFlow $TAG" \
+              --notes-file .github/release-notes.md \
+              --latest
+          fi
