@@ -49,6 +49,9 @@ jobs:
             artifact: CreatorFlow-macos-intel
             rust-targets: x86_64-apple-darwin
             tauri-args: --target x86_64-apple-darwin
+            # x86_64 binaries are not ad-hoc signed by the linker (arm64 ones are), so the bundled
+            # creatorflow-server / creatorflow-mcp would make the app's codesign fail.
+            rustflags: -C link-arg=-Wl,-adhoc_codesign
             bundle-paths: |
               apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
 
@@ -87,6 +90,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: ${{ matrix.rustflags }}
         with:
           projectPath: apps/desktop
           tauriScript: pnpm tauri
