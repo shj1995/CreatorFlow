@@ -9,11 +9,15 @@ import {
   SlidersHorizontal,
   Info,
   Sparkles,
+  Layers,
+  Zap,
+  Clock,
 } from 'lucide-react';
 import {
   AppSettings,
   PLATFORM_IDS,
   PLATFORM_RULES,
+  PublishDispatchMode,
   TagPlacement,
   createDefaultPublishingDefaultsSettings,
 } from '@creatorflow/shared';
@@ -24,6 +28,32 @@ interface PublishingSectionProps {
   draft: AppSettings;
   onUpdateDraft: (updater: (prev: AppSettings) => AppSettings) => void;
 }
+
+const DISPATCH_MODE_OPTIONS: Array<{
+  id: PublishDispatchMode;
+  title: string;
+  badge?: string;
+  desc: string;
+}> = [
+  {
+    id: 'concurrent',
+    title: '并发发布（默认）',
+    badge: '推荐',
+    desc: '同一账号下不同平台间无关联风控，入队后同时打开多平台标签页并行上传视频与填写资料；同一平台的多个任务仍会自动串行防冲突。',
+  },
+  {
+    id: 'staggered',
+    title: '错峰串行',
+    desc: '同一账号下按平台逐个串行执行，每个平台完成后间隔指定时长（附加 0~5s 随机抖动）再启动下一平台，适合带宽受限或保守风控场景。',
+  },
+];
+
+const DEFAULT_STAGGER_PRESETS = [
+  { value: 15, label: '15 秒', hint: '轻度错峰' },
+  { value: 30, label: '30 秒（推荐）', hint: '平衡节奏与安全' },
+  { value: 60, label: '60 秒', hint: '稳妥低频' },
+  { value: 180, label: '3 分钟', hint: '高保守风控' },
+];
 
 const TAG_PLACEMENT_OPTIONS: Array<{
   id: TagPlacement;
@@ -53,6 +83,9 @@ export function PublishingSection({
 }: PublishingSectionProps) {
   const pub =
     draft.publishingDefaults ?? createDefaultPublishingDefaultsSettings();
+  const defaultDispatchMode: PublishDispatchMode =
+    pub.defaultDispatchMode ?? 'concurrent';
+  const defaultStaggerSeconds = pub.defaultStaggerSeconds ?? 30;
 
   const updatePub = (
     patch: Partial<NonNullable<AppSettings['publishingDefaults']>>,
@@ -68,6 +101,114 @@ export function PublishingSection({
 
   return (
     <div className="space-y-5">
+      {/* Default Queue Dispatch Mode */}
+      <section className="cf-card p-5 space-y-4">
+        <div className="flex items-start gap-3">
+          <div className="h-9 w-9 rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+            <Layers className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="text-[14.5px] font-semibold text-ink">
+              发布队列默认调度方式
+            </h3>
+            <p className="text-[12px] text-ink-muted mt-0.5">
+              设置同一账号向多个平台加入发布队列时的默认调度策略，入队弹窗中仍可按需临时切换
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {DISPATCH_MODE_OPTIONS.map((opt) => {
+            const selected = defaultDispatchMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() =>
+                  updatePub(
+                    opt.id === 'staggered'
+                      ? {
+                          defaultDispatchMode: 'staggered',
+                          defaultStaggerSeconds,
+                        }
+                      : { defaultDispatchMode: 'concurrent' },
+                  )
+                }
+                className={`rounded-xl border p-4 text-left transition-all flex flex-col gap-2 ${
+                  selected
+                    ? 'border-accent bg-accent-soft/55 ring-2 ring-accent/20 shadow-sm'
+                    : 'border-line bg-subtle/25 hover:border-line-strong hover:bg-subtle/50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {opt.id === 'concurrent' ? (
+                      <Zap className="h-4 w-4 text-accent shrink-0" />
+                    ) : (
+                      <Clock className="h-4 w-4 text-indigo-500 shrink-0" />
+                    )}
+                    <span className="text-[13px] font-semibold text-ink">
+                      {opt.title}
+                    </span>
+                    {opt.badge && (
+                      <span className="rounded-full bg-accent/15 text-accent px-1.5 py-0.5 text-[10px] font-semibold leading-none">
+                        {opt.badge}
+                      </span>
+                    )}
+                  </div>
+                  {selected && (
+                    <span className="h-4.5 w-4.5 rounded-full bg-accent text-white flex items-center justify-center p-0.5 shrink-0">
+                      <Check className="h-3 w-3 stroke-[2.6]" />
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[11.5px] text-ink-muted leading-relaxed">
+                  {opt.desc}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+
+        {defaultDispatchMode === 'staggered' && (
+          <div className="rounded-xl border border-line bg-subtle/35 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
+              <Clock className="h-3.5 w-3.5 text-indigo-500" />
+              <span>默认平台间错峰间隔（反风控随机抖动 +0~5s）</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {DEFAULT_STAGGER_PRESETS.map((preset) => (
+                <button
+                  key={preset.value}
+                  type="button"
+                  onClick={() =>
+                    updatePub({ defaultStaggerSeconds: preset.value })
+                  }
+                  className={`rounded-lg border px-2.5 py-2 text-center transition-all ${
+                    defaultStaggerSeconds === preset.value
+                      ? 'border-accent bg-accent-soft text-accent font-semibold'
+                      : 'border-line bg-surface text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  <div className="text-[12px]">{preset.label}</div>
+                  <div className="text-[10px] opacity-75 mt-0.5">
+                    {preset.hint}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="rounded-xl border border-blue-500/20 bg-blue-500/10 px-3.5 py-2.5 flex items-start gap-2 text-[12px] text-blue-700 dark:text-blue-300">
+          <Info className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            无论采用并发发布还是错峰串行，队列与扩展均严格遵循「先上传视频 → 等待视频上传完成 → 自动填写资料」流程，避免上传未完导致封面、章节或标签被覆盖。
+          </span>
+        </div>
+      </section>
+
       {/* Tag Placement */}
       <section className="cf-card p-5 space-y-4">
         <div className="flex items-start gap-3">
@@ -193,7 +334,7 @@ export function PublishingSection({
                 </span>
               </div>
               <p className="text-[12px] text-ink-muted mt-0.5">
-                CreatorFlow 内置各平台实时合规校验规则与自动填充适配矩阵（所有平台均严格只填充、绝不自动点击发布）
+                CreatorFlow 内置各平台实时合规校验规则与自动填充适配矩阵（默认半自动终审只填资料不误发，亦可在队列中按需选择全自动发布）
               </p>
             </div>
           </div>

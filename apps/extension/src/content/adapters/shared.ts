@@ -12,6 +12,7 @@ import {
   findInputByLabel,
   handleCropConfirmModal,
   humanDelay,
+  injectFileObjectToInput,
   injectFileToInput,
   isControlOrWrapperVisible,
   isDomEngineFastMode,
@@ -225,6 +226,83 @@ async function waitForCoverFileInput(
     if (found) return found;
   }
   return null;
+}
+
+/**
+ * Returns the URL of the preview image a cover card currently shows: the first `<img>` with a
+ * real `src`, else the first CSS `background-image: url(...)` on the card or its descendants.
+ * Returns "" when the card renders no image at all.
+ */
+export function readPreviewImageSrc(el: Element | null | undefined): string {
+  if (!el) return "";
+  const img = Array.from(el.querySelectorAll<HTMLImageElement>("img")).find((i) =>
+    Boolean((i.getAttribute("src") ?? "").trim()),
+  );
+  if (img) return (img.getAttribute("src") ?? "").trim();
+
+  const win = el.ownerDocument?.defaultView;
+  const nodes: Element[] = [el, ...Array.from(el.querySelectorAll("*"))];
+  for (const node of nodes.slice(0, 80)) {
+    let bg = (node as HTMLElement).style?.backgroundImage ?? "";
+    if (!bg || bg === "none") {
+      try {
+        bg = win?.getComputedStyle(node).backgroundImage ?? "";
+      } catch {
+        bg = "";
+      }
+    }
+    const m = /url\(\s*["']?([^"')]+)["']?\s*\)/i.exec(bg);
+    if (m?.[1]) return m[1].trim();
+  }
+  return "";
+}
+
+export type ImageOrientation = "portrait" | "landscape" | "square";
+
+/**
+ * Decodes `src` and returns its natural orientation, or null when it cannot be decoded within
+ * `timeoutMs` (jsdom, network error, revoked blob URL). Natural size is readable even for
+ * cross-origin images, so this works on platform CDN thumbnails.
+ */
+export async function probeImageOrientation(
+  src: string,
+  doc: Document,
+  timeoutMs: number,
+): Promise<ImageOrientation | null> {
+  if (!src) return null;
+  const classify = (w: number, h: number): ImageOrientation | null => {
+    if (!(w > 0 && h > 0)) return null;
+    if (h / w > 1.1) return "portrait";
+    if (w / h > 1.1) return "landscape";
+    return "square";
+  };
+
+  const existing = Array.from(doc.querySelectorAll<HTMLImageElement>("img")).find(
+    (i) => i.getAttribute("src") === src && i.complete && i.naturalWidth > 0,
+  );
+  if (existing) return classify(existing.naturalWidth, existing.naturalHeight);
+
+  const ImageCtor = (doc.defaultView as (Window & typeof globalThis) | null)?.Image;
+  if (!ImageCtor) return null;
+  return new Promise<ImageOrientation | null>((resolve) => {
+    const probe = new ImageCtor();
+    let done = false;
+    const finish = (val: ImageOrientation | null) => {
+      if (done) return;
+      done = true;
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), Math.max(0, timeoutMs));
+    probe.onload = () => {
+      clearTimeout(timer);
+      finish(classify(probe.naturalWidth, probe.naturalHeight));
+    };
+    probe.onerror = () => {
+      clearTimeout(timer);
+      finish(null);
+    };
+    probe.src = src;
+  });
 }
 
 function findNewlyOpenedModal(doc: Document, before: Set<HTMLElement>): HTMLElement | null {
@@ -458,7 +536,7 @@ export async function fillCoverUpload(
 
 export async function fillSmallVideoUpload(
   platform: PlatformId,
-  ctx: FillContext,
+  ctx: FillContext & { videoFile?: File | null },
 ): Promise<StepCallbackReturn> {
   const doc = getRootDocument(ctx);
 
@@ -466,13 +544,18 @@ export async function fillSmallVideoUpload(
     return { status: "skipped", message: "未开启小视频直传" };
   }
 
+  const videoFile = ctx.videoFile ?? null;
   const videoAsset = ctx.videoAsset;
-  if (!videoAsset || videoAsset.bytes.byteLength === 0) {
+  const hasFile = Boolean(videoFile && videoFile.size > 0);
+  const hasBytes = Boolean(videoAsset && videoAsset.bytes.byteLength > 0);
+  if (!hasFile && !hasBytes) {
     return {
       status: "warning",
-      message: "未获取到视频数据（可能超过 150MB 直传上限或本地视频文件不存在）",
+      message: "未获取到视频数据（可能超过 512MB 直传上限或本地视频文件不存在）",
     };
   }
+
+  const fileName = videoFile?.name || videoAsset?.fileName || "video.mp4";
 
   const selectors = resolveFieldSelectors(
     platform,
@@ -481,15 +564,17 @@ export async function fillSmallVideoUpload(
       'input[type="file"][accept*="video"]',
       'input[type="file"][accept*=".mp4"]',
       'input[type="file"][accept*=".mov"]',
-      '[class*="video-upload"] input[type="file"]',
-      '[class*="upload-video"] input[type="file"]',
+      '[class*="video-upload"] input[type="file"]:not([accept*="image"]):not([accept*=".jpg"]):not([accept*=".jpeg"]):not([accept*=".png"])',
+      '[class*="upload-video"] input[type="file"]:not([accept*="image"]):not([accept*=".jpg"]):not([accept*=".jpeg"]):not([accept*=".png"])',
+      '.ant-upload-drag input[type="file"]:not([accept*="image"]):not([accept*=".jpg"]):not([accept*=".jpeg"]):not([accept*=".png"])',
+      '.bcc-upload-wrapper input[type="file"]:not([accept*="image"]):not([accept*=".jpg"]):not([accept*=".jpeg"]):not([accept*=".png"])',
     ],
     ctx.customSelectors,
   );
 
   const match = await waitForElementWithSelector<HTMLInputElement>(selectors, {
     root: doc,
-    timeoutMs: 400,
+    timeoutMs: isDomEngineFastMode() ? 200 : 2500,
     visibleOnly: false,
   });
 
@@ -500,24 +585,26 @@ export async function fillSmallVideoUpload(
     };
   }
 
-  const ok = injectFileToInput(
-    match.element,
-    videoAsset.bytes,
-    videoAsset.fileName,
-    videoAsset.mimeType,
-  );
+  const ok = videoFile
+    ? injectFileObjectToInput(match.element, videoFile)
+    : injectFileToInput(
+        match.element,
+        videoAsset!.bytes,
+        videoAsset!.fileName,
+        videoAsset!.mimeType,
+      );
 
   if (!ok) {
     return {
       status: "warning",
-      message: `视频文件注入未生效，请手动拖拽 ${videoAsset.fileName}`,
+      message: `视频文件注入未生效，请手动拖拽 ${fileName}`,
       selectorUsed: match.selector,
     };
   }
 
   return {
     status: "success",
-    message: `已注入视频文件（${videoAsset.fileName}）`,
+    message: `已注入视频文件（${fileName}）`,
     selectorUsed: match.selector,
   };
 }

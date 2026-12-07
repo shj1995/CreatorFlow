@@ -9,9 +9,13 @@ import {
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   sendBackgroundMessage,
+  type ActiveRunnerJobSummary,
   type ActiveTabInfo,
   type BroadcastEvent,
   type HealthCheckResult,
+  type PipelineStage,
+  type RunnerStatusSnapshot,
+  type VideoUploadPhase,
 } from "../shared/messages";
 import {
   createDefaultExtensionSettings,
@@ -38,18 +42,37 @@ const EMPTY_TAB: ActiveTabInfo = {
   contentScriptReady: false,
 };
 
+export interface SidePanelPipelineStatus {
+  tabId: number;
+  runId: string;
+  platform: PlatformId;
+  stage: PipelineStage;
+  message: string;
+  uploadProgress?: number | null;
+  uploadPhase?: VideoUploadPhase;
+  canSkipWait?: boolean;
+}
+
 export const SidePanelApp: React.FC = () => {
   const [settings, setSettings] = useState<ExtensionSettings>(createDefaultExtensionSettings);
   const [activeTab, setActiveTab] = useState<ActiveTabInfo>(EMPTY_TAB);
+  const activeTabRef = useRef<ActiveTabInfo>(EMPTY_TAB);
+  activeTabRef.current = activeTab;
   const [health, setHealth] = useState<HealthCheckResult | null>(null);
+  const [runnerStatus, setRunnerStatus] = useState<RunnerStatusSnapshot | null>(null);
   const [works, setWorks] = useState<Work[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
 
-  // Live execution log state
+  // Live execution log & upload-wait pipeline state
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(false);
+  runningRef.current = running;
   const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [pipelineStatus, setPipelineStatus] = useState<SidePanelPipelineStatus | null>(null);
+  const pipelineStatusRef = useRef<SidePanelPipelineStatus | null>(null);
+  pipelineStatusRef.current = pipelineStatus;
   const [steps, setSteps] = useState<FillStepResult[]>([]);
   const [lastReport, setLastReport] = useState<FillReport | null>(null);
   const [lastWarnings, setLastWarnings] = useState<string[]>([]);
@@ -64,13 +87,15 @@ export const SidePanelApp: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [tabInfo, healthRes, worksRes] = await Promise.all([
+      const [tabInfo, healthRes, worksRes, runnerRes] = await Promise.all([
         sendBackgroundMessage({ type: "BG_PING_ACTIVE_TAB" }),
         sendBackgroundMessage({ type: "BG_HEALTH_CHECK" }),
         sendBackgroundMessage({ type: "BG_LIST_WORKS", params: { limit: 100 } }),
+        sendBackgroundMessage({ type: "BG_GET_RUNNER_STATUS" }),
       ]);
       setActiveTab(tabInfo);
       setHealth(healthRes);
+      setRunnerStatus(runnerRes);
       if (worksRes.ok) {
         setWorks(worksRes.data.items);
       } else {
@@ -131,6 +156,8 @@ export const SidePanelApp: React.FC = () => {
         setActiveTab(message.tab);
       } else if (message.type === "HEALTH_STATUS_UPDATE") {
         setHealth(message.result);
+      } else if (message.type === "RUNNER_STATUS_UPDATE") {
+        setRunnerStatus(message.status);
       } else if (message.type === "REMOTE_DATA_CHANGED") {
         void sendBackgroundMessage({ type: "BG_LIST_WORKS", params: { limit: 100 } }).then(
           (res) => {
@@ -140,6 +167,56 @@ export const SidePanelApp: React.FC = () => {
       } else if (message.type === "FILL_STEP_PROGRESS") {
         if (activeRunIdRef.current && message.runId === activeRunIdRef.current) {
           setSteps((prev) => [...prev, message.step]);
+        }
+      } else if (message.type === "PIPELINE_STAGE_UPDATE") {
+        const isTerminal =
+          message.stage === "done" ||
+          message.stage === "error" ||
+          message.stage === "cancelled" ||
+          message.stage === "needs_attention";
+        const matchesRun = Boolean(
+          activeRunIdRef.current && message.runId === activeRunIdRef.current,
+        );
+        const matchesPipelineTab =
+          pipelineStatusRef.current !== null && message.tabId === pipelineStatusRef.current.tabId;
+        const matchesTab =
+          activeTabRef.current.tabId !== null && message.tabId === activeTabRef.current.tabId;
+        if (matchesRun || matchesPipelineTab || matchesTab) {
+          if (isTerminal) {
+            pipelineStatusRef.current = null;
+            setPipelineStatus(null);
+            if (!runningRef.current) {
+              if (activeRunIdRef.current === message.runId) {
+                activeRunIdRef.current = null;
+              }
+              if (message.stage === "error" || message.stage === "needs_attention") {
+                setLastWarnings([message.message]);
+              } else if (message.stage === "done") {
+                void sendBackgroundMessage({
+                  type: "BG_LIST_WORKS",
+                  params: { limit: 100 },
+                }).then((res) => {
+                  if (res.ok) setWorks(res.data.items);
+                });
+              }
+            }
+          } else {
+            if (!activeRunIdRef.current) {
+              activeRunIdRef.current = message.runId;
+            }
+            const nextStatus: SidePanelPipelineStatus = {
+              tabId: message.tabId,
+              runId: message.runId,
+              platform: message.platform,
+              stage: message.stage,
+              message: message.message,
+              uploadProgress: message.uploadProgress,
+              uploadPhase: message.uploadPhase,
+              canSkipWait: message.canSkipWait,
+            };
+            pipelineStatusRef.current = nextStatus;
+            setPipelineStatus(nextStatus);
+          }
         }
       }
     };
@@ -261,18 +338,141 @@ export const SidePanelApp: React.FC = () => {
       setLastWarnings([`执行异常: ${err instanceof Error ? err.message : String(err)}`]);
     } finally {
       setRunning(false);
+      if (activeRunIdRef.current === runId) {
+        activeRunIdRef.current = null;
+      }
     }
+  };
+
+  const handleUploadAndFill = async (
+    effectiveWork: Work,
+    platform: PlatformId,
+  ): Promise<{ ok: boolean; message: string }> => {
+    const targetTabId = activeTab.tabId;
+    if (!targetTabId) {
+      return { ok: false, message: "当前标签页未连接" };
+    }
+    const runId = `sp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeRunIdRef.current = runId;
+    setRunning(true);
+    setSteps([]);
+    setLastReport(null);
+    setLastWarnings([]);
+    const initialStatus: SidePanelPipelineStatus = {
+      tabId: targetTabId,
+      runId,
+      platform,
+      stage: "probing",
+      message: `正在检测 ${PLATFORM_RULES[platform].shortName} 页面状态…`,
+      canSkipWait: false,
+    };
+    pipelineStatusRef.current = initialStatus;
+    setPipelineStatus(initialStatus);
+
+    try {
+      const res = await sendBackgroundMessage({
+        type: "BG_UPLOAD_AND_FILL",
+        tabId: targetTabId,
+        workId: effectiveWork.id,
+        work: effectiveWork,
+        platform,
+        runId,
+        options: { ...settings.fillOptions, uploadVideoSmallOnly: false },
+      });
+
+      if (res.ok) {
+        setLastWarnings(res.data.warnings);
+        if (res.data.report) {
+          setLastReport(res.data.report);
+          setSteps(res.data.report.steps);
+          const fresh = await sendBackgroundMessage({ type: "BG_GET_WORK", id: effectiveWork.id });
+          if (fresh.ok) {
+            setWorks((prev) => prev.map((w) => (w.id === fresh.data.id ? fresh.data : w)));
+          }
+        }
+        if (res.data.outcome === "done") {
+          return { ok: true, message: res.data.message ?? "视频上传与智能填充已完成" };
+        }
+        if (res.data.outcome === "cancelled") {
+          return { ok: false, message: res.data.message ?? "已取消上传并填充" };
+        }
+        return {
+          ok: false,
+          message: res.data.attentionReason ?? res.data.message ?? "请检查页面状态后重试",
+        };
+      }
+
+      const msg = `执行失败: ${res.error}`;
+      setLastWarnings([msg]);
+      return { ok: false, message: msg };
+    } catch (err) {
+      const msg = `执行异常: ${err instanceof Error ? err.message : String(err)}`;
+      setLastWarnings([msg]);
+      return { ok: false, message: msg };
+    } finally {
+      setRunning(false);
+      pipelineStatusRef.current = null;
+      setPipelineStatus(null);
+      if (activeRunIdRef.current === runId) {
+        activeRunIdRef.current = null;
+      }
+    }
+  };
+
+  const handleCancelUploadAndFill = async () => {
+    const targetTabId = pipelineStatusRef.current?.tabId ?? activeTabRef.current.tabId;
+    if (targetTabId === null) return;
+    const res = await sendBackgroundMessage({
+      type: "BG_CANCEL_UPLOAD_AND_FILL",
+      tabId: targetTabId,
+    }).catch(() => null);
+    if (!runningRef.current && res?.ok && !res.data.cancelled) {
+      pipelineStatusRef.current = null;
+      setPipelineStatus(null);
+      activeRunIdRef.current = null;
+    }
+  };
+
+  const handleSkipUploadWait = async () => {
+    const targetTabId = pipelineStatusRef.current?.tabId ?? activeTabRef.current.tabId;
+    if (targetTabId === null) return;
+    await sendBackgroundMessage({
+      type: "BG_SKIP_UPLOAD_WAIT",
+      tabId: targetTabId,
+    }).catch(() => {});
   };
 
   const handleWorkUpdated = (updated: Work) => {
     setWorks((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
   };
 
+  const activeRunnerJobs: ActiveRunnerJobSummary[] =
+    runnerStatus?.activeJobs && runnerStatus.activeJobs.length > 0
+      ? runnerStatus.activeJobs
+      : runnerStatus?.activeJobId && runnerStatus.activePlatform
+        ? [
+            {
+              jobId: runnerStatus.activeJobId,
+              platform: runnerStatus.activePlatform,
+              stage: "running",
+              stageMessage: runnerStatus.activeStage ?? "处理中…",
+            },
+          ]
+        : [];
+  const highlightedRunnerJob =
+    activeRunnerJobs.find(
+      (j) =>
+        (activeTab.tabId !== null && j.tabId === activeTab.tabId) ||
+        (activeTab.platform !== null && j.platform === activeTab.platform),
+    ) ?? activeRunnerJobs[0];
+
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <TopBar
         activeTab={activeTab}
         health={health}
+        runnerStatus={runnerStatus}
+        accountName={settings.mode === "local" ? settings.accountName : undefined}
         loading={loading}
         theme={settings.theme}
         onRefresh={refreshAll}
@@ -280,6 +480,36 @@ export const SidePanelApp: React.FC = () => {
         onOpenOptions={handleOpenOptions}
         onOpenPlatformUrl={handleOpenPlatformUrl}
       />
+
+      {activeRunnerJobs.length > 0 && highlightedRunnerJob && (
+        <div className="border-b border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-medium text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-950/60 dark:text-indigo-200">
+          {activeRunnerJobs.length > 1 ? (
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-500" />
+                <span className="truncate font-semibold">
+                  并发执行中 ({activeRunnerJobs.length} 个平台)：
+                  {activeRunnerJobs
+                    .map((j) => PLATFORM_RULES[j.platform]?.shortName ?? j.platform)
+                    .join(" / ")}
+                </span>
+              </div>
+              <div className="truncate pl-4 text-[10px] opacity-85">
+                {PLATFORM_RULES[highlightedRunnerJob.platform]?.shortName}：
+                {highlightedRunnerJob.stageMessage ?? "处理中…"}
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-indigo-500" />
+              <span className="truncate">
+                队列执行中 · {PLATFORM_RULES[highlightedRunnerJob.platform]?.shortName}：
+                {highlightedRunnerJob.stageMessage ?? "处理中…"}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       <main className="flex-1">
         {selectedWork ? (
@@ -289,6 +519,7 @@ export const SidePanelApp: React.FC = () => {
             fillOptions={settings.fillOptions}
             running={running}
             uploadingVideo={uploadingVideo}
+            pipelineStatus={pipelineStatus}
             steps={steps}
             lastReport={lastReport}
             lastWarnings={lastWarnings}
@@ -302,6 +533,9 @@ export const SidePanelApp: React.FC = () => {
             onChangeFillOptions={handleChangeFillOptions}
             onUploadVideo={handleUploadVideo}
             onExecuteFill={handleExecuteFill}
+            onUploadAndFill={handleUploadAndFill}
+            onCancelUploadAndFill={handleCancelUploadAndFill}
+            onSkipUploadWait={handleSkipUploadWait}
             onWorkUpdated={handleWorkUpdated}
           />
         ) : (

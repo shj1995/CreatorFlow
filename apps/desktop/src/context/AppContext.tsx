@@ -8,16 +8,28 @@ import React, {
   useState,
 } from 'react';
 import {
+  Account,
   AppSettings,
+  ConnectedExtensionSession,
+  CreateAccountInput,
   CreateTemplateInput,
   CreateWorkInput,
   CreatorFlowApiClient,
+  DEFAULT_ACCOUNT_ID,
+  DetectedChromeProfile,
+  EnqueuePublishJobsInput,
+  EnqueuePublishJobsResponse,
   FillReport,
   HealthResponse,
+  LaunchAccountBrowserRequest,
+  LaunchAccountBrowserResponse,
   MediaLibraryStats,
+  PLATFORM_RULES,
   PlatformId,
+  PublishJob,
   SyncExternalResponse,
   TemplatePreset,
+  UpdateAccountInput,
   UpdatePublishStateInput,
   UpdateTemplateInput,
   UpdateWorkInput,
@@ -26,6 +38,7 @@ import {
   createDefaultAppSettings,
   createDefaultMcpSettings,
   createDefaultMediaLibrarySettings,
+  createDefaultPublishStates,
   createDefaultPublishingDefaultsSettings,
   normalizeTags,
 } from '@creatorflow/shared';
@@ -55,6 +68,16 @@ interface AppContextValue {
   health: HealthResponse | null;
   healthLatencyMs: number | null;
   extensionPresence: ExtensionPresence;
+  extensionSessions: ConnectedExtensionSession[];
+
+  accounts: Account[];
+  accountsLoading: boolean;
+  activeAccountId: string;
+  activeAccount: Account | null;
+  setActiveAccountId: (accountId: string) => void;
+
+  publishJobs: PublishJob[];
+  publishJobsLoading: boolean;
 
   works: Work[];
   worksTotal: number;
@@ -76,14 +99,40 @@ interface AppContextValue {
 
   refreshAll: () => Promise<void>;
   refreshHealth: () => Promise<HealthResponse | null>;
+  refreshAccounts: () => Promise<Account[]>;
+  refreshExtensionSessions: () => Promise<void>;
+  refreshPublishJobs: () => Promise<void>;
   refreshWorks: () => Promise<void>;
   refreshTemplates: () => Promise<void>;
   refreshLogs: () => Promise<void>;
   refreshSettings: () => Promise<void>;
   refreshMediaStats: () => Promise<MediaLibraryStats | null>;
 
+  createAccount: (input: CreateAccountInput) => Promise<Account>;
+  updateAccount: (id: string, patch: UpdateAccountInput) => Promise<Account>;
+  deleteAccount: (id: string) => Promise<void>;
+  detectChromeProfiles: () => Promise<DetectedChromeProfile[]>;
+  launchAccountBrowser: (
+    accountId: string,
+    req?: LaunchAccountBrowserRequest,
+  ) => Promise<LaunchAccountBrowserResponse>;
+
+  enqueuePublishJobs: (
+    input: EnqueuePublishJobsInput,
+  ) => Promise<EnqueuePublishJobsResponse>;
+  cancelPublishJob: (id: string) => Promise<PublishJob>;
+  retryPublishJob: (id: string) => Promise<PublishJob>;
+  resumePublishJob: (id: string) => Promise<PublishJob>;
+  deletePublishJob: (id: string) => Promise<void>;
+  clearFinishedPublishJobs: (accountId?: string) => Promise<number>;
+
   createWork: (input: CreateWorkInput) => Promise<Work>;
   updateWork: (id: string, patch: UpdateWorkInput) => Promise<Work>;
+  transferWorksAccount: (
+    targetWorks: Work[],
+    targetAccountId: string,
+    opts?: { mode?: 'move' | 'copy'; resetPublishStates?: boolean },
+  ) => Promise<Work[]>;
   upsertWorkLocal: (work: Work) => void;
   deleteWork: (id: string, opts?: { cleanupMedia?: boolean }) => Promise<void>;
   duplicateWork: (id: string) => Promise<Work>;
@@ -132,6 +181,14 @@ function normalizeAppSettings(raw: AppSettings): AppSettings {
     publishingDefaults: {
       ...defaultPub,
       ...(raw.publishingDefaults ?? {}),
+      defaultDispatchMode:
+        raw.publishingDefaults?.defaultDispatchMode ??
+        defaultPub.defaultDispatchMode ??
+        'concurrent',
+      defaultStaggerSeconds:
+        raw.publishingDefaults?.defaultStaggerSeconds ??
+        defaultPub.defaultStaggerSeconds ??
+        30,
     },
     mcp: {
       ...defaultMcp,
@@ -147,6 +204,17 @@ function normalizeAppSettings(raw: AppSettings): AppSettings {
     },
     customSelectors: raw.customSelectors ?? {},
   };
+}
+
+const ACTIVE_ACCOUNT_STORAGE_KEY = 'creatorflow_active_account_id';
+
+function loadStoredAccountId(): string {
+  try {
+    const val = window.localStorage.getItem(ACTIVE_ACCOUNT_STORAGE_KEY)?.trim();
+    return val || DEFAULT_ACCOUNT_ID;
+  } catch {
+    return DEFAULT_ACCOUNT_ID;
+  }
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
@@ -169,6 +237,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [wsConnected, setWsConnected] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthLatencyMs, setHealthLatencyMs] = useState<number | null>(null);
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState(false);
+  const [activeAccountId, setActiveAccountIdState] = useState<string>(() =>
+    loadStoredAccountId(),
+  );
+  const activeAccountIdRef = useRef<string>(activeAccountId);
+  activeAccountIdRef.current = activeAccountId;
+
+  const setActiveAccountId = useCallback((nextId: string) => {
+    const clean = nextId.trim() || DEFAULT_ACCOUNT_ID;
+    activeAccountIdRef.current = clean;
+    setActiveAccountIdState(clean);
+    try {
+      window.localStorage.setItem(ACTIVE_ACCOUNT_STORAGE_KEY, clean);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const activeAccount = useMemo(
+    () => accounts.find((a) => a.id === activeAccountId) ?? accounts[0] ?? null,
+    [accounts, activeAccountId],
+  );
+
+  const [extensionSessions, setExtensionSessions] = useState<
+    ConnectedExtensionSession[]
+  >([]);
+  const [publishJobs, setPublishJobs] = useState<PublishJob[]>([]);
+  const [publishJobsLoading, setPublishJobsLoading] = useState(false);
 
   const [works, setWorks] = useState<Work[]>([]);
   const [worksTotal, setWorksTotal] = useState(0);
@@ -277,10 +375,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [client, recomputeExtensionPresence]);
 
+  const refreshAccounts = useCallback(async (): Promise<Account[]> => {
+    setAccountsLoading(true);
+    try {
+      const list = await client.listAccounts();
+      setAccounts(list);
+      if (list.length > 0 && !list.some((a) => a.id === activeAccountIdRef.current)) {
+        const fallback = list.find((a) => a.isDefault) ?? list[0];
+        setActiveAccountId(fallback.id);
+      }
+      return list;
+    } catch {
+      return [];
+    } finally {
+      setAccountsLoading(false);
+    }
+  }, [client, setActiveAccountId]);
+
+  const refreshExtensionSessions = useCallback(async () => {
+    try {
+      const sessions = await client.listExtensionSessions();
+      setExtensionSessions(sessions);
+      if (sessions.length > 0) {
+        const latest = sessions[0];
+        setExtensionPresence({
+          onlineCount: sessions.length,
+          lastPlatform: latest.platform ?? null,
+          lastUrl: latest.url ?? undefined,
+          lastSeenAt: Date.now(),
+        });
+      }
+    } catch {
+      // ignore if offline
+    }
+  }, [client]);
+
+  const refreshPublishJobs = useCallback(async () => {
+    setPublishJobsLoading(true);
+    try {
+      const list = await client.listPublishJobs({ limit: 200 });
+      setPublishJobs(list);
+    } catch {
+      // ignore if offline
+    } finally {
+      setPublishJobsLoading(false);
+    }
+  }, [client]);
+
   const refreshWorks = useCallback(async () => {
     setWorksLoading(true);
     try {
-      const res = await client.listWorks({ limit: 500, offset: 0 });
+      const res = await client.listWorks({
+        accountId: activeAccountId,
+        limit: 500,
+        offset: 0,
+      });
       setWorks(res.items);
       setWorksTotal(res.total);
     } catch {
@@ -288,31 +437,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setWorksLoading(false);
     }
-  }, [client]);
+  }, [client, activeAccountId]);
 
   const refreshTemplates = useCallback(async () => {
     setTemplatesLoading(true);
     try {
-      const list = await client.listTemplates();
+      const list = await client.listTemplates({ accountId: activeAccountId });
       setTemplates(list);
     } catch {
       // handled via apiOnline status
     } finally {
       setTemplatesLoading(false);
     }
-  }, [client]);
+  }, [client, activeAccountId]);
 
   const refreshLogs = useCallback(async () => {
     setLogsLoading(true);
     try {
-      const list = await client.listLogs({ limit: 100 });
+      const list = await client.listLogs({
+        accountId: activeAccountId,
+        limit: 100,
+      });
       setLogs(list);
     } catch {
       // handled via apiOnline status
     } finally {
       setLogsLoading(false);
     }
-  }, [client]);
+  }, [client, activeAccountId]);
 
   const refreshSettings = useCallback(async () => {
     try {
@@ -341,6 +493,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const h = await refreshHealth();
     if (!h) return;
     await Promise.all([
+      refreshAccounts(),
+      refreshExtensionSessions(),
+      refreshPublishJobs(),
       refreshWorks(),
       refreshTemplates(),
       refreshLogs(),
@@ -349,6 +504,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ]);
   }, [
     refreshHealth,
+    refreshAccounts,
+    refreshExtensionSessions,
+    refreshPublishJobs,
     refreshWorks,
     refreshTemplates,
     refreshLogs,
@@ -397,6 +555,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           switch (msg.type) {
             case 'work.created': {
               const created = msg.payload.work;
+              const workAcc = created.accountId ?? DEFAULT_ACCOUNT_ID;
+              if (workAcc !== activeAccountIdRef.current) break;
               setWorks((prev) => {
                 if (prev.some((w) => w.id === created.id)) {
                   return prev.map((w) => (w.id === created.id ? created : w));
@@ -408,9 +568,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
             case 'work.updated': {
               const updated = msg.payload.work;
-              setWorks((prev) =>
-                prev.map((w) => (w.id === updated.id ? updated : w)),
-              );
+              const workAcc = updated.accountId ?? DEFAULT_ACCOUNT_ID;
+              if (workAcc !== activeAccountIdRef.current) {
+                setWorks((prev) => {
+                  const existed = prev.some((w) => w.id === updated.id);
+                  if (existed) {
+                    setWorksTotal((t) => Math.max(0, t - 1));
+                  }
+                  return prev.filter((w) => w.id !== updated.id);
+                });
+                break;
+              }
+              setWorks((prev) => {
+                if (prev.some((w) => w.id === updated.id)) {
+                  return prev.map((w) => (w.id === updated.id ? updated : w));
+                }
+                setWorksTotal((t) => t + 1);
+                return [updated, ...prev];
+              });
               setLastRemoteWorkUpdate({ work: updated, at: Date.now() });
               break;
             }
@@ -418,6 +593,91 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const deletedId = msg.payload.id;
               setWorks((prev) => prev.filter((w) => w.id !== deletedId));
               setWorksTotal((t) => Math.max(0, t - 1));
+              break;
+            }
+            case 'account.created': {
+              const created = msg.payload.account;
+              setAccounts((prev) =>
+                prev.some((a) => a.id === created.id)
+                  ? prev.map((a) => (a.id === created.id ? created : a))
+                  : [...prev, created],
+              );
+              break;
+            }
+            case 'account.updated': {
+              const updated = msg.payload.account;
+              setAccounts((prev) =>
+                prev.map((a) => (a.id === updated.id ? updated : a)),
+              );
+              break;
+            }
+            case 'account.deleted': {
+              const deletedId = msg.payload.id;
+              setAccounts((prev) => {
+                const remaining = prev.filter((a) => a.id !== deletedId);
+                if (activeAccountIdRef.current === deletedId && remaining.length > 0) {
+                  const fallback = remaining.find((a) => a.isDefault) ?? remaining[0];
+                  setActiveAccountId(fallback.id);
+                }
+                return remaining;
+              });
+              break;
+            }
+            case 'extension.sessions': {
+              const sessions = msg.payload.sessions ?? [];
+              setExtensionSessions(sessions);
+              const latest = sessions[0];
+              setExtensionPresence({
+                onlineCount: sessions.length,
+                lastPlatform: latest?.platform ?? null,
+                lastUrl: latest?.url ?? undefined,
+                lastSeenAt: sessions.length > 0 ? Date.now() : undefined,
+              });
+              break;
+            }
+            case 'job.created': {
+              const job = msg.payload.job;
+              setPublishJobs((prev) =>
+                prev.some((j) => j.id === job.id)
+                  ? prev.map((j) => (j.id === job.id ? job : j))
+                  : [job, ...prev],
+              );
+              break;
+            }
+            case 'job.updated': {
+              const job = msg.payload.job;
+              setPublishJobs((prev) => {
+                const prevJob = prev.find((j) => j.id === job.id);
+                if (prevJob?.status !== job.status) {
+                  const pname = PLATFORM_RULES[job.platform]?.shortName ?? job.platform;
+                  if (job.status === 'ready_to_publish') {
+                    toast.success(
+                      `${pname} 已完成上传与资料填写`,
+                      '请前往对应账号 Chrome 窗口终审并点击发布',
+                    );
+                  } else if (job.status === 'published') {
+                    toast.success(`${pname} 自动发布成功`, job.stageMessage ?? '');
+                  } else if (job.status === 'needs_attention') {
+                    toast.warning(
+                      `${pname} 发布任务需要人工接管`,
+                      job.attentionReason ?? job.stageMessage ?? '请前往发布队列查看',
+                    );
+                  } else if (job.status === 'failed') {
+                    toast.error(
+                      `${pname} 发布任务失败`,
+                      job.errorMessage ?? job.stageMessage ?? '请查看详情',
+                    );
+                  }
+                }
+                return prev.some((j) => j.id === job.id)
+                  ? prev.map((j) => (j.id === job.id ? job : j))
+                  : [job, ...prev];
+              });
+              break;
+            }
+            case 'job.deleted': {
+              const deletedId = msg.payload.id;
+              setPublishJobs((prev) => prev.filter((j) => j.id !== deletedId));
               break;
             }
             case 'publish.updated': {
@@ -554,27 +814,192 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  // ---- Account & Queue Mutations ----
+
+  const createAccount = useCallback(
+    async (input: CreateAccountInput): Promise<Account> => {
+      const created = await client.createAccount(input);
+      await refreshAccounts();
+      return created;
+    },
+    [client, refreshAccounts],
+  );
+
+  const updateAccount = useCallback(
+    async (id: string, patch: UpdateAccountInput): Promise<Account> => {
+      const updated = await client.updateAccount(id, patch);
+      await refreshAccounts();
+      return updated;
+    },
+    [client, refreshAccounts],
+  );
+
+  const deleteAccount = useCallback(
+    async (id: string): Promise<void> => {
+      await client.deleteAccount(id);
+      await refreshAccounts();
+      await Promise.all([refreshWorks(), refreshTemplates(), refreshLogs(), refreshPublishJobs()]);
+    },
+    [client, refreshAccounts, refreshWorks, refreshTemplates, refreshLogs, refreshPublishJobs],
+  );
+
+  const detectChromeProfiles = useCallback(
+    async (): Promise<DetectedChromeProfile[]> => {
+      return client.detectChromeProfiles();
+    },
+    [client],
+  );
+
+  const launchAccountBrowser = useCallback(
+    async (
+      accountId: string,
+      req?: LaunchAccountBrowserRequest,
+    ): Promise<LaunchAccountBrowserResponse> => {
+      return client.launchAccountBrowser(accountId, req);
+    },
+    [client],
+  );
+
+  const enqueuePublishJobs = useCallback(
+    async (
+      input: EnqueuePublishJobsInput,
+    ): Promise<EnqueuePublishJobsResponse> => {
+      const res = await client.enqueuePublishJobs({
+        ...input,
+        accountId: input.accountId ?? activeAccountId,
+      });
+      await refreshPublishJobs();
+      return res;
+    },
+    [client, activeAccountId, refreshPublishJobs],
+  );
+
+  const cancelPublishJob = useCallback(
+    async (id: string): Promise<PublishJob> => {
+      const updated = await client.cancelPublishJob(id);
+      setPublishJobs((prev) => prev.map((j) => (j.id === id ? updated : j)));
+      return updated;
+    },
+    [client],
+  );
+
+  const retryPublishJob = useCallback(
+    async (id: string): Promise<PublishJob> => {
+      const updated = await client.retryPublishJob(id);
+      setPublishJobs((prev) => prev.map((j) => (j.id === id ? updated : j)));
+      return updated;
+    },
+    [client],
+  );
+
+  const resumePublishJob = useCallback(
+    async (id: string): Promise<PublishJob> => {
+      const updated = await client.resumePublishJob(id);
+      setPublishJobs((prev) => prev.map((j) => (j.id === id ? updated : j)));
+      return updated;
+    },
+    [client],
+  );
+
+  const deletePublishJob = useCallback(
+    async (id: string): Promise<void> => {
+      await client.deletePublishJob(id);
+      setPublishJobs((prev) => prev.filter((j) => j.id !== id));
+    },
+    [client],
+  );
+
+  const clearFinishedPublishJobs = useCallback(
+    async (accountId?: string): Promise<number> => {
+      const res = await client.clearFinishedPublishJobs(accountId);
+      await refreshPublishJobs();
+      return res.deleted;
+    },
+    [client, refreshPublishJobs],
+  );
+
   // ---- CRUD Mutations ----
 
   const createWork = useCallback(
     async (input: CreateWorkInput): Promise<Work> => {
-      const created = await client.createWork(input);
-      setWorks((prev) =>
-        prev.some((w) => w.id === created.id) ? prev : [created, ...prev],
-      );
-      setWorksTotal((t) => t + 1);
+      const created = await client.createWork({
+        ...input,
+        accountId: input.accountId ?? activeAccountId,
+      });
+      if ((created.accountId ?? DEFAULT_ACCOUNT_ID) === activeAccountId) {
+        setWorks((prev) =>
+          prev.some((w) => w.id === created.id) ? prev : [created, ...prev],
+        );
+        setWorksTotal((t) => t + 1);
+      }
       return created;
     },
-    [client],
+    [client, activeAccountId],
   );
 
   const updateWork = useCallback(
     async (id: string, patch: UpdateWorkInput): Promise<Work> => {
       const updated = await client.updateWork(id, patch);
-      setWorks((prev) => prev.map((w) => (w.id === id ? updated : w)));
+      const updatedAcc = updated.accountId ?? DEFAULT_ACCOUNT_ID;
+      if (updatedAcc !== activeAccountIdRef.current) {
+        setWorks((prev) => {
+          const existed = prev.some((w) => w.id === id);
+          if (existed) {
+            setWorksTotal((t) => Math.max(0, t - 1));
+          }
+          return prev.filter((w) => w.id !== id);
+        });
+      } else {
+        setWorks((prev) =>
+          prev.some((w) => w.id === id)
+            ? prev.map((w) => (w.id === id ? updated : w))
+            : [updated, ...prev],
+        );
+      }
       return updated;
     },
     [client],
+  );
+
+  const transferWorksAccount = useCallback(
+    async (
+      targetWorks: Work[],
+      targetAccountId: string,
+      opts?: { mode?: 'move' | 'copy'; resetPublishStates?: boolean },
+    ): Promise<Work[]> => {
+      const mode = opts?.mode ?? 'move';
+      const resetPublishStates = opts?.resetPublishStates ?? false;
+      const results: Work[] = [];
+
+      for (const work of targetWorks) {
+        if (mode === 'copy') {
+          const created = await client.createWork({
+            accountId: targetAccountId,
+            status: work.common.title.trim() ? 'ready' : 'draft',
+            common: work.common,
+            platforms: work.platforms,
+            publishStates: createDefaultPublishStates(),
+            notes: work.notes,
+          });
+          results.push(created);
+        } else {
+          const patch: UpdateWorkInput = {
+            accountId: targetAccountId,
+            ...(resetPublishStates
+              ? {
+                  publishStates: createDefaultPublishStates(),
+                  status: work.common.title.trim() ? 'ready' : 'draft',
+                }
+              : {}),
+          };
+          const moved = await updateWork(work.id, patch);
+          results.push(moved);
+        }
+      }
+
+      return results;
+    },
+    [client, updateWork],
   );
 
   const upsertWorkLocal = useCallback((work: Work) => {
@@ -621,11 +1046,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const createTemplate = useCallback(
     async (input: CreateTemplateInput): Promise<TemplatePreset> => {
-      const created = await client.createTemplate(input);
+      const created = await client.createTemplate({
+        ...input,
+        accountId: input.accountId ?? activeAccountId,
+      });
       setTemplates((prev) => [created, ...prev]);
       return created;
     },
-    [client],
+    [client, activeAccountId],
   );
 
   const updateTemplate = useCallback(
@@ -738,6 +1166,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     health,
     healthLatencyMs,
     extensionPresence,
+    extensionSessions,
+    accounts,
+    accountsLoading,
+    activeAccountId,
+    activeAccount,
+    setActiveAccountId,
+    publishJobs,
+    publishJobsLoading,
     works,
     worksTotal,
     worksLoading,
@@ -752,13 +1188,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     lastRemoteWorkUpdate,
     refreshAll,
     refreshHealth,
+    refreshAccounts,
+    refreshExtensionSessions,
+    refreshPublishJobs,
     refreshWorks,
     refreshTemplates,
     refreshLogs,
     refreshSettings,
     refreshMediaStats,
+    createAccount,
+    updateAccount,
+    deleteAccount,
+    detectChromeProfiles,
+    launchAccountBrowser,
+    enqueuePublishJobs,
+    cancelPublishJob,
+    retryPublishJob,
+    resumePublishJob,
+    deletePublishJob,
+    clearFinishedPublishJobs,
     createWork,
     updateWork,
+    transferWorksAccount,
     upsertWorkLocal,
     deleteWork,
     duplicateWork,

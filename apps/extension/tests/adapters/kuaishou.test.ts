@@ -20,7 +20,7 @@ describe("kuaishouAdapter (快手)", () => {
     document.body.innerHTML = "";
   });
 
-  it("fills all Kuaishou fields end-to-end (portrait cover crop, description + max 5 #topics, cascader domain category, original protection, collection, location, visibility/download/duet, schedule) and NEVER clicks publish", async () => {
+  it("fills all Kuaishou fields end-to-end (portrait cover crop, description + max 4 #topics, cascader domain category, original protection, collection, location, visibility/download/duet, schedule) and NEVER clicks publish", async () => {
     const domState = mountKuaishouDom(document);
     const work = createTestWork();
     const progressSteps: string[] = [];
@@ -41,8 +41,11 @@ describe("kuaishouAdapter (快手)", () => {
     expect(domState.uploadedCoverName).toBe("ks-3x4.png");
     expect(domState.cropConfirmed).toBe(true);
     expect(domState.getEditorText()).toContain(work.common.description);
-    // Max 5 topics on Kuaishou
-    expect(domState.selectedTopics).toEqual(work.common.tags.slice(0, 5));
+    // Max 4 topics on Kuaishou
+    expect(domState.selectedTopics).toEqual(work.common.tags.slice(0, 4));
+    const tagsStep = report.steps.find((s) => s.step === "tags");
+    expect(tagsStep?.label).toContain("最多4个");
+    expect(tagsStep?.message).toContain("上限 4 个");
     expect(domState.savedChapters).toEqual([
       { timeSec: 0, title: "痛点分析与开场" },
       { timeSec: 85, title: "五大平台一键填充演示" },
@@ -63,7 +66,7 @@ describe("kuaishouAdapter (快手)", () => {
     expect(domState.publishClicks).toBe(0);
   });
 
-  it("truncates >500 char description with warning, caps #topics at 5, and gracefully degrades on partial DOM", async () => {
+  it("truncates >500 char description with warning, caps #topics at 4, and gracefully degrades on partial DOM", async () => {
     const domState = mountKuaishouDom(document, { partialDom: true });
     const longDesc = "快".repeat(550);
     const work = createTestWork({
@@ -86,7 +89,8 @@ describe("kuaishouAdapter (快手)", () => {
     expect(descStep?.status).toBe("warning");
     expect(countGraphemes(domState.getEditorText().split(/\s+#/)[0])).toBeLessThanOrEqual(500);
     expect(domState.getEditorText().startsWith("#")).toBe(false);
-    expect(domState.selectedTopics.length).toBe(5);
+    expect(domState.selectedTopics.length).toBe(4);
+    expect(domState.selectedTopics).toEqual(["标签1", "标签2", "标签3", "标签4"]);
     expect(report.steps.find((s) => s.step === "category")?.status).toBe("warning");
     expect(report.steps.find((s) => s.step === "original")?.status).toBe("warning");
     expect(domState.publishClicks).toBe(0);
@@ -285,7 +289,7 @@ describe("kuaishouAdapter (快手)", () => {
     expect(editClicks).toBe(0);
   });
 
-  it("handles live 2026 Kuaishou #work-description-edit topic chips (5 separate chips via _desc-dropdown_ without merging) and 10-chapter / 12-char / >5s-gap chapter modal with idempotent clear", async () => {
+  it("handles live 2026 Kuaishou #work-description-edit topic chips (strictly max 4 separate chips via _desc-dropdown_ without merging) and 10-chapter / 12-char / >5s-gap chapter modal with idempotent clear", async () => {
     let savedChapters: Array<{ timeSec: number; title: string }> = [
       { timeSec: 99, title: "旧章节" },
     ];
@@ -478,7 +482,7 @@ describe("kuaishouAdapter (快手)", () => {
       doc: document,
     });
 
-    // 5 distinct atomic tag chips (exact match over prefix option, NOT merged pairs!)
+    // Strictly max 4 distinct atomic tag chips (5th and 6th tags dropped, exact match over prefix option, NOT merged pairs!)
     const tagChips = Array.from(editor.querySelectorAll<HTMLElement>(".at-tag-item")).map(
       (el) => el.getAttribute("data-tag-name"),
     );
@@ -487,8 +491,11 @@ describe("kuaishouAdapter (快手)", () => {
       "初中数学",
       "有理数及其大小比较",
       "数学知识讲解",
-      "人教版",
     ]);
+    const tagsStep = report.steps.find((s) => s.step === "tags");
+    expect(tagsStep?.status).toBe("success");
+    expect(tagsStep?.label).toContain("最多4个");
+    expect(tagsStep?.message).toContain("上限 4 个");
 
     // Exactly 10 saved chapters (old chapter cleared, too-close skipped, titles <=12 chars, capped at 10)
     const chStep = report.steps.find((s) => s.step === "chapters");
@@ -498,5 +505,46 @@ describe("kuaishouAdapter (快手)", () => {
     expect(savedChapters[1]).toEqual({ timeSec: 12, title: "这节课学什么" });
     expect(savedChapters[2].title.length).toBeLessThanOrEqual(12);
     expect(savedChapters[9]).toEqual({ timeSec: 224, title: "数轴三要素" });
+  });
+
+  it("strictly caps 5 kuaishou tagsOverride inputs to 4 tags on live #work-description-edit", async () => {
+    document.body.innerHTML = `
+      <div id="work-description-edit" class="_description_17g9x_24" contenteditable="true"></div>
+      <button type="button" id="ks-pub">发布</button>
+    `;
+    const editor = document.getElementById("work-description-edit")!;
+    const baseWork = createTestWork();
+    const work = createTestWork({
+      platforms: {
+        ...baseWork.platforms,
+        kuaishou: {
+          ...baseWork.platforms.kuaishou,
+          tagsOverride: ["高中地理", "必修一", "大气的组成和垂直分层", "地理知识讲解", "人教版"],
+        },
+      },
+    });
+
+    const report = await kuaishouAdapter.fill({
+      work,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillChapters: false,
+        fillOriginal: false,
+        fillExtra: false,
+        fillSchedule: false,
+      }),
+      doc: document,
+    });
+
+    const tagsStep = report.steps.find((s) => s.step === "tags");
+    expect(tagsStep?.status).toBe("success");
+    expect(tagsStep?.message).toContain("4 个");
+    expect(tagsStep?.message).toContain("上限 4 个");
+    const content = editor.textContent ?? "";
+    expect(content).toContain("#高中地理");
+    expect(content).toContain("#必修一");
+    expect(content).toContain("#大气的组成和垂直分层");
+    expect(content).toContain("#地理知识讲解");
+    expect(content).not.toContain("#人教版");
   });
 });

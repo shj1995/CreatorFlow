@@ -7,6 +7,7 @@ import {
   mapExternalResponseToWorkInputs,
   PLATFORM_RULES,
   resolvePlatformPayload,
+  type Account,
   type AppSettings,
   type AssetKind,
   type CreateWorkInput,
@@ -21,14 +22,20 @@ import {
   type WorksQueryParams,
 } from "@creatorflow/shared";
 import { uint8ArrayToBase64 } from "./binary";
-import type { HealthCheckResult, SerializedBinaryAsset } from "./messages";
+import type {
+  ContentRequest,
+  HealthCheckResult,
+  SerializedBinaryAsset,
+} from "./messages";
 import {
   getExternalPublishStates,
   saveExternalPublishState,
   type ExtensionSettings,
 } from "./storage";
 
-export const MAX_INLINE_VIDEO_BYTES = 150 * 1024 * 1024; // 150 MiB safety cap
+export const MAX_INLINE_VIDEO_BYTES = 512 * 1024 * 1024; // 512 MiB chunked transfer cap
+/** 12 MiB raw binary (~16 MiB base64) per IPC frame, safely 4x under Chrome's 64 MiB sendMessage limit */
+export const VIDEO_IPC_CHUNK_BYTES = 12 * 1024 * 1024;
 
 function createLocalClient(settings: ExtensionSettings): CreatorFlowApiClient {
   return new CreatorFlowApiClient({
@@ -155,7 +162,10 @@ export async function listWorks(
 ): Promise<WorksListResponse> {
   if (settings.mode === "local") {
     const client = createLocalClient(settings);
-    return client.listWorks(params);
+    return client.listWorks({
+      ...params,
+      accountId: params?.accountId ?? settings.accountId,
+    });
   }
 
   let items = await fetchExternalWorksRaw(settings.externalApi);
@@ -253,6 +263,25 @@ export async function fetchLocalAppSettings(
   return client.getSettings();
 }
 
+export async function listLocalAccounts(settings: ExtensionSettings): Promise<Account[]> {
+  if (settings.mode !== "local") return [];
+  const client = createLocalClient(settings);
+  return client.listAccounts();
+}
+
+export async function getLocalAccount(
+  settings: ExtensionSettings,
+  accountId: string,
+): Promise<Account | null> {
+  if (settings.mode !== "local") return null;
+  const client = createLocalClient(settings);
+  try {
+    return await client.getAccount(accountId);
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchLocalCustomSelectors(
   settings: ExtensionSettings,
 ): Promise<CustomSelectorsMap> {
@@ -287,6 +316,19 @@ function guessMimeAndName(
     }
   } catch {
     // ignore
+  }
+  // Local asset URLs (`/assets/cover_portrait`) carry no extension: make the fallback name's
+  // extension match the served type so a PNG cover is never uploaded as `*.jpg`.
+  const extByMime: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+  };
+  const ext = extByMime[mimeType.toLowerCase()];
+  if (ext && /\.[a-z0-9]{2,5}$/i.test(fallbackName)) {
+    return { fileName: fallbackName.replace(/\.[a-z0-9]{2,5}$/i, `.${ext}`), mimeType };
   }
   return { fileName: fallbackName, mimeType };
 }
@@ -360,7 +402,7 @@ async function fetchWorkAsset(
   if (settings.mode === "local" && hasLocalPath) {
     if (isVideo && work.common.video.sizeBytes && maxBytes && work.common.video.sizeBytes > maxBytes) {
       throw new Error(
-        `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 150MB 直传限制，请使用「在 Finder 中定位视频」拖入上传`,
+        `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 ${(maxBytes / (1024 * 1024)).toFixed(0)}MB 直传限制，请使用「在 Finder 中定位视频」拖入上传`,
       );
     }
     const client = createLocalClient(settings);
@@ -499,4 +541,191 @@ export async function prepareFillAssets(
     videoAsset,
     warnings,
   };
+}
+
+export type StreamVideoToTabResult =
+  | {
+      ok: true;
+      transferId: string;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+    }
+  | {
+      ok: false;
+      warning: string;
+    };
+
+/**
+ * Streams a work's video file from Local Desktop API (or remote HTTP URL) to a tab's
+ * Content Script in 12 MiB binary chunks (~16 MiB base64 per message), completely bypassing
+ * Chrome MV3's 64 MiB single `tabs.sendMessage` IPC limit while keeping Service Worker RAM low.
+ */
+export async function streamWorkVideoToTab(
+  settings: ExtensionSettings,
+  work: Work,
+  sendToTab: <TResp>(msg: ContentRequest) => Promise<TResp>,
+  onProgress?: (sentBytes: number, totalBytes: number) => void,
+): Promise<StreamVideoToTabResult> {
+  const rawPath = work.common.video.localPath?.trim() ?? "";
+  if (!rawPath) {
+    return { ok: false, warning: "该作品未配置本地视频文件路径" };
+  }
+
+  let assetUrl = "";
+  let headers: Record<string, string> | undefined;
+  const isRemoteUrl = /^https?:\/\//i.test(rawPath);
+
+  if (settings.mode === "local" && !isRemoteUrl) {
+    if (work.common.video.sizeBytes && work.common.video.sizeBytes > MAX_INLINE_VIDEO_BYTES) {
+      return {
+        ok: false,
+        warning: `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 ${(MAX_INLINE_VIDEO_BYTES / (1024 * 1024)).toFixed(0)}MB 直传上限，请使用「在 Finder 中定位视频」拖入上传`,
+      };
+    }
+    const client = createLocalClient(settings);
+    assetUrl = client.getAssetUrl(work.id, "video");
+    headers = {};
+    if (settings.localApiKey.trim()) {
+      headers.Authorization = `Bearer ${settings.localApiKey.trim()}`;
+    }
+  } else if (isRemoteUrl) {
+    assetUrl = rawPath;
+    headers = settings.mode === "external" ? buildExternalHeaders(settings.externalApi) : undefined;
+  } else {
+    return { ok: false, warning: "外部 API 模式不支持读取本机绝对路径视频文件" };
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(assetUrl, { method: "GET", headers });
+  } catch (err) {
+    return {
+      ok: false,
+      warning: `拉取视频资源失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!resp.ok) {
+    return { ok: false, warning: `拉取视频资源失败 (${resp.status})` };
+  }
+
+  const headerLen = Number(resp.headers.get("content-length") || "0");
+  const expectedTotal = headerLen > 0 ? headerLen : (work.common.video.sizeBytes ?? 0);
+  if (expectedTotal > MAX_INLINE_VIDEO_BYTES) {
+    return {
+      ok: false,
+      warning: `视频体积 ${(expectedTotal / (1024 * 1024)).toFixed(1)}MB 超过 ${(MAX_INLINE_VIDEO_BYTES / (1024 * 1024)).toFixed(0)}MB 直传上限，请手动拖入上传`,
+    };
+  }
+
+  const { fileName, mimeType } = guessMimeAndName(
+    assetUrl,
+    resp.headers.get("content-type"),
+    work.common.video.fileName || `${work.id}.mp4`,
+    "video/mp4",
+  );
+
+  const transferId = `vtx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+  try {
+    const startRes = await sendToTab<{ ok: boolean; error?: string }>({
+      type: "VIDEO_TRANSFER_START",
+      transferId,
+      fileName,
+      mimeType,
+      totalBytes: expectedTotal,
+    });
+    if (!startRes?.ok) {
+      throw new Error(startRes?.error || "初始化视频分片传输失败");
+    }
+
+    let chunkIndex = 0;
+    let totalSent = 0;
+
+    const emitChunk = async (bytes: Uint8Array) => {
+      if (bytes.byteLength === 0) return;
+      totalSent += bytes.byteLength;
+      if (totalSent > MAX_INLINE_VIDEO_BYTES) {
+        throw new Error(
+          `视频体积超过 ${(MAX_INLINE_VIDEO_BYTES / (1024 * 1024)).toFixed(0)}MB 安全直传上限`,
+        );
+      }
+      const chunkRes = await sendToTab<{ ok: boolean; error?: string }>({
+        type: "VIDEO_TRANSFER_CHUNK",
+        transferId,
+        index: chunkIndex++,
+        base64: uint8ArrayToBase64(bytes),
+      });
+      if (!chunkRes?.ok) {
+        throw new Error(chunkRes?.error || `视频分片 #${chunkIndex} 传输失败`);
+      }
+      onProgress?.(totalSent, expectedTotal || totalSent);
+    };
+
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      let pendingParts: Uint8Array[] = [];
+      let pendingBytes = 0;
+
+      const flushPending = async () => {
+        if (pendingBytes === 0) return;
+        let combined: Uint8Array;
+        if (pendingParts.length === 1) {
+          combined = pendingParts[0];
+        } else {
+          combined = new Uint8Array(pendingBytes);
+          let offset = 0;
+          for (const part of pendingParts) {
+            combined.set(part, offset);
+            offset += part.byteLength;
+          }
+        }
+        pendingParts = [];
+        pendingBytes = 0;
+
+        for (let off = 0; off < combined.byteLength; off += VIDEO_IPC_CHUNK_BYTES) {
+          const slice = combined.subarray(off, Math.min(off + VIDEO_IPC_CHUNK_BYTES, combined.byteLength));
+          await emitChunk(slice);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          pendingParts.push(value);
+          pendingBytes += value.byteLength;
+          if (pendingBytes >= VIDEO_IPC_CHUNK_BYTES) {
+            await flushPending();
+          }
+        }
+      }
+      await flushPending();
+    } else {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      for (let off = 0; off < buf.byteLength; off += VIDEO_IPC_CHUNK_BYTES) {
+        const slice = buf.subarray(off, Math.min(off + VIDEO_IPC_CHUNK_BYTES, buf.byteLength));
+        await emitChunk(slice);
+      }
+    }
+
+    if (totalSent === 0) {
+      throw new Error("读取到的视频文件为空 (0 字节)");
+    }
+
+    return {
+      ok: true,
+      transferId,
+      fileName,
+      mimeType,
+      sizeBytes: totalSent,
+    };
+  } catch (err) {
+    await sendToTab({ type: "VIDEO_TRANSFER_ABORT", transferId }).catch(() => {});
+    return {
+      ok: false,
+      warning: `视频传输失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }

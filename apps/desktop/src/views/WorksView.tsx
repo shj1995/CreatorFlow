@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   LayoutGrid,
@@ -13,6 +13,10 @@ import {
   Upload,
   RefreshCw,
   AlertTriangle,
+  Rocket,
+  ArrowRightLeft,
+  CheckSquare,
+  Check,
 } from 'lucide-react';
 import {
   PLATFORM_IDS,
@@ -40,6 +44,8 @@ interface WorksViewProps {
   onEditWork: (work: Work, initialPlatform?: PlatformId) => void;
   onOpenNewWork: (prefill?: { videoPath?: string; title?: string }) => void;
   onGoSettings: () => void;
+  onEnqueuePublish?: (work: Work) => void;
+  onTransferWorks?: (works: Work[]) => void;
 }
 
 type StatusFilter = 'all' | WorkStatus;
@@ -49,11 +55,14 @@ export function WorksView({
   onEditWork,
   onOpenNewWork,
   onGoSettings,
+  onEnqueuePublish,
+  onTransferWorks,
 }: WorksViewProps) {
   const {
     client,
     connection,
     apiOnline,
+    activeAccountId,
     works,
     worksLoading,
     settings,
@@ -71,6 +80,32 @@ export function WorksView({
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
   const [dragOver, setDragOver] = useState(false);
   const [deletingWork, setDeletingWork] = useState<Work | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+
+  // Reset batch selection cleanly when switching accounts or when selected works are moved/deleted
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setSelectionMode(false);
+  }, [activeAccountId]);
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(works.map((w) => w.id));
+      const next = new Set(Array.from(prev).filter((id) => validIds.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [works]);
+
+  const toggleSelectWork = (workId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(workId)) next.delete(workId);
+      else next.add(workId);
+      return next;
+    });
+  };
 
   const filteredWorks = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -242,6 +277,29 @@ export function WorksView({
               </button>
             </div>
 
+            {onTransferWorks && works.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectionMode((v) => {
+                    if (v) setSelectedIds(new Set());
+                    return !v;
+                  });
+                }}
+                className={`py-1.5 px-2.5 text-[12px] inline-flex items-center gap-1.5 rounded-lg border transition-colors ${
+                  selectionMode
+                    ? 'border-accent bg-accent-soft text-accent font-medium'
+                    : 'border-line bg-surface text-ink-secondary hover:text-ink hover:bg-subtle'
+                }`}
+                title="开启多选以批量转换作品所属账号"
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">
+                  {selectionMode ? '退出批量' : '批量转号'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => refreshWorks()}
@@ -351,6 +409,60 @@ export function WorksView({
             })}
           </div>
         </div>
+
+        {/* Batch Transfer Action Bar */}
+        {selectionMode && onTransferWorks && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent-soft/50 px-3.5 py-2 text-[12px]">
+            <div className="flex items-center gap-3">
+              <span className="font-semibold text-accent">
+                已选择 {selectedIds.size} / {filteredWorks.length} 个作品
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedIds(new Set(filteredWorks.map((w) => w.id)))
+                }
+                className="text-ink-secondary hover:text-ink underline-offset-2 hover:underline"
+              >
+                全选当前列表
+              </button>
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="text-ink-muted hover:text-ink"
+                >
+                  清空选择
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={selectedIds.size === 0}
+                onClick={() => {
+                  const chosen = works.filter((w) => selectedIds.has(w.id));
+                  if (chosen.length > 0) onTransferWorks(chosen);
+                }}
+                className="cf-btn-primary py-1 px-3 text-[12px] disabled:opacity-45"
+              >
+                <ArrowRightLeft className="h-3.5 w-3.5" />
+                <span>批量转换账号 ({selectedIds.size})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectionMode(false);
+                  setSelectedIds(new Set());
+                }}
+                className="cf-btn-ghost py-1 px-2 text-[12px]"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Main Content Area */}
@@ -426,12 +538,19 @@ export function WorksView({
                 work.common.video.durationSecs != null
                   ? formatDuration(work.common.video.durationSecs)
                   : '';
+              const isSelected = selectedIds.has(work.id);
 
               return (
                 <article
                   key={work.id}
-                  onClick={() => onEditWork(work)}
-                  className="group cf-card overflow-hidden flex flex-col cursor-pointer hover:border-accent/45 hover:shadow-md transition-all duration-150"
+                  onClick={() =>
+                    selectionMode ? toggleSelectWork(work.id) : onEditWork(work)
+                  }
+                  className={`group cf-card overflow-hidden flex flex-col cursor-pointer transition-all duration-150 ${
+                    isSelected
+                      ? 'border-accent ring-2 ring-accent/40 shadow-md'
+                      : 'hover:border-accent/45 hover:shadow-md'
+                  }`}
                 >
                   {/* Thumbnail Area */}
                   <div className="relative aspect-video bg-subtle overflow-hidden border-b border-line">
@@ -456,6 +575,21 @@ export function WorksView({
                     <div className="absolute top-2 left-2">
                       <WorkStatusBadge status={work.status} />
                     </div>
+
+                    {/* Top-right Batch Selection Checkbox */}
+                    {selectionMode && (
+                      <div className="absolute top-2 right-2">
+                        <span
+                          className={`flex h-5 w-5 items-center justify-center rounded-md border shadow-sm transition-colors ${
+                            isSelected
+                              ? 'border-accent bg-accent text-white'
+                              : 'border-white/80 bg-black/45 text-transparent backdrop-blur-xs'
+                          }`}
+                        >
+                          <Check className="h-3.5 w-3.5 stroke-[2.8]" />
+                        </span>
+                      </div>
+                    )}
 
                     {/* Bottom-right Video Duration / Resolution Badges */}
                     {(durLabel || resLabel) && (
@@ -515,6 +649,32 @@ export function WorksView({
                       />
 
                       <div className="flex items-center gap-0.5 opacity-80 group-hover:opacity-100 transition-opacity">
+                        {onEnqueuePublish && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onEnqueuePublish(work);
+                            }}
+                            className="rounded-md p-1 text-accent hover:bg-accent-soft transition-colors"
+                            title="加入自动发布队列"
+                          >
+                            <Rocket className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {onTransferWorks && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTransferWorks([work]);
+                            }}
+                            className="rounded-md p-1 text-ink-muted hover:text-accent hover:bg-accent-soft transition-colors"
+                            title="转换所属账号"
+                          >
+                            <ArrowRightLeft className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {work.common.video.localPath?.trim() && (
                           <button
                             type="button"
@@ -576,14 +736,34 @@ export function WorksView({
                       work.common.video.width,
                       work.common.video.height,
                     );
+                    const isSelected = selectedIds.has(work.id);
                     return (
                       <tr
                         key={work.id}
-                        onClick={() => onEditWork(work)}
-                        className="hover:bg-subtle/50 cursor-pointer transition-colors"
+                        onClick={() =>
+                          selectionMode
+                            ? toggleSelectWork(work.id)
+                            : onEditWork(work)
+                        }
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-accent-soft/45 hover:bg-accent-soft/60'
+                            : 'hover:bg-subtle/50'
+                        }`}
                       >
                         <td className="py-2.5 pl-4 pr-3 max-w-[320px]">
                           <div className="flex items-center gap-3 min-w-0">
+                            {selectionMode && (
+                              <span
+                                className={`flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border transition-colors ${
+                                  isSelected
+                                    ? 'border-accent bg-accent text-white'
+                                    : 'border-line bg-canvas text-transparent'
+                                }`}
+                              >
+                                <Check className="h-3 w-3 stroke-[2.8]" />
+                              </span>
+                            )}
                             <div className="h-10 w-16 rounded-md overflow-hidden bg-subtle border border-line shrink-0 flex items-center justify-center">
                               <AssetImage
                                 assetUrl={assetUrl}
@@ -639,6 +819,32 @@ export function WorksView({
                         </td>
                         <td className="py-2.5 pl-3 pr-4 whitespace-nowrap text-right">
                           <div className="inline-flex items-center gap-1">
+                            {onEnqueuePublish && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onEnqueuePublish(work);
+                                }}
+                                className="rounded-md p-1.5 text-accent hover:bg-accent-soft"
+                                title="加入自动发布队列"
+                              >
+                                <Rocket className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            {onTransferWorks && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onTransferWorks([work]);
+                                }}
+                                className="rounded-md p-1.5 text-ink-muted hover:text-accent hover:bg-accent-soft"
+                                title="转换所属账号"
+                              >
+                                <ArrowRightLeft className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {

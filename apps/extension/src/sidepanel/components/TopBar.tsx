@@ -13,12 +13,18 @@ import {
   WifiOff,
 } from "lucide-react";
 import React, { useState } from "react";
-import type { ActiveTabInfo, HealthCheckResult } from "../../shared/messages";
+import type {
+  ActiveTabInfo,
+  HealthCheckResult,
+  RunnerStatusSnapshot,
+} from "../../shared/messages";
 import type { ThemeMode } from "../../shared/storage";
 
 interface TopBarProps {
   activeTab: ActiveTabInfo;
   health: HealthCheckResult | null;
+  runnerStatus?: RunnerStatusSnapshot | null;
+  accountName?: string;
   loading: boolean;
   theme: ThemeMode;
   onRefresh: () => void;
@@ -30,6 +36,8 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   health,
+  runnerStatus,
+  accountName,
   loading,
   theme,
   onRefresh,
@@ -133,8 +141,23 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </div>
 
-        {/* Right: Connection indicator & toolbar controls */}
+        {/* Right: Account + Connection indicator & toolbar controls */}
         <div className="flex shrink-0 items-center gap-1">
+          {accountName && health?.mode !== "external" && (
+            <button
+              type="button"
+              onClick={onOpenOptions}
+              title={`当前 Chrome 窗口已绑定账号：${accountName}${runnerStatus?.connected ? "（自动队列执行器在线）" : "（执行器未连接）"}，点击可在设置中切换`}
+              className="flex max-w-[92px] items-center gap-1 rounded-full border border-indigo-200/80 bg-indigo-50/70 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 transition hover:bg-indigo-100/80 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-300"
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  runnerStatus?.connected ? "bg-emerald-500" : "bg-slate-400"
+                }`}
+              />
+              <span className="truncate">{accountName}</span>
+            </button>
+          )}
           <div
             title={connectionTitle}
             className={`flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium ${

@@ -7,13 +7,18 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::chrome::default_account_profile_dir;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    deep_merge_json, AppSettings, BilibiliConfig, Chapter, ChannelsConfig, CoverAssets,
-    CreateTemplateRequest, CreateWorkRequest, DouyinConfig, FillReport, KuaishouConfig,
-    PatchTemplateRequest, PatchWorkRequest, PlatformId, PlatformPublishState, PublishStatus,
-    TemplatePreset, UpdatePublishStateRequest, VideoMeta, Work, WorkCommon, WorkPlatforms,
-    WorkPublishStates, WorkStatus, WorksListResponse, XiaohongshuConfig,
+    deep_merge_json, default_account_color, default_enabled_platforms, Account, AppSettings,
+    BilibiliConfig, Chapter, ChannelsConfig, ChromeProfileMode, CoverAssets, CreateAccountRequest,
+    CreateTemplateRequest, CreateWorkRequest, DouyinConfig, EnqueuePublishJobsRequest,
+    EnqueuePublishJobsResponse, FillReport, JobProgressUpdate, KuaishouConfig, PatchAccountRequest,
+    PatchTemplateRequest, PatchWorkRequest, PlatformId, PlatformPublishState, PublishDispatchMode,
+    PublishJob, PublishJobMode, PublishJobStatus, PublishStatus, SkippedPublishJobItem,
+    TemplatePreset,
+    UpdatePublishStateRequest, VideoMeta, Work, WorkCommon, WorkPlatforms, WorkPublishStates,
+    WorkStatus, WorksListResponse, XiaohongshuConfig, DEFAULT_ACCOUNT_ID,
 };
 
 #[derive(Clone)]
@@ -142,8 +147,142 @@ impl Database {
                 )?;
             }
 
+            if current_version < 2 {
+                conn.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS accounts (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        color TEXT NOT NULL DEFAULT '#6366F1',
+                        notes TEXT,
+                        is_default INTEGER NOT NULL DEFAULT 0,
+                        chrome_profile_mode TEXT NOT NULL DEFAULT 'isolated_dir',
+                        chrome_user_data_dir TEXT NOT NULL,
+                        chrome_profile_directory TEXT,
+                        enabled_platforms_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS publish_jobs (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        work_id TEXT NOT NULL,
+                        work_title TEXT NOT NULL,
+                        platform TEXT NOT NULL,
+                        mode TEXT NOT NULL DEFAULT 'review',
+                        status TEXT NOT NULL,
+                        stage_message TEXT NOT NULL DEFAULT '',
+                        attention_reason TEXT,
+                        error_message TEXT,
+                        tab_id INTEGER,
+                        published_url TEXT,
+                        fill_report_json TEXT,
+                        run_after TEXT,
+                        stagger_seconds INTEGER NOT NULL DEFAULT 20,
+                        started_at TEXT,
+                        finished_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_publish_jobs_account_status
+                        ON publish_jobs(account_id, status, created_at ASC);
+                    ",
+                )?;
+
+                for table in ["works", "templates", "fill_logs"] {
+                    if !Self::column_exists(conn, table, "account_id")? {
+                        conn.execute(
+                            &format!(
+                                "ALTER TABLE {table} ADD COLUMN account_id TEXT NOT NULL DEFAULT '{DEFAULT_ACCOUNT_ID}'"
+                            ),
+                            [],
+                        )?;
+                    }
+                }
+
+                conn.execute_batch(
+                    "
+                    CREATE INDEX IF NOT EXISTS idx_works_account_id ON works(account_id);
+                    CREATE INDEX IF NOT EXISTS idx_templates_account_id ON templates(account_id);
+                    CREATE INDEX IF NOT EXISTS idx_fill_logs_account_id ON fill_logs(account_id);
+                    ",
+                )?;
+
+                let now = Utc::now().to_rfc3339();
+                let default_profile_dir = default_account_profile_dir(DEFAULT_ACCOUNT_ID)
+                    .to_string_lossy()
+                    .to_string();
+                let enabled_json = serde_json::to_string(&default_enabled_platforms())
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+                conn.execute(
+                    "INSERT OR IGNORE INTO accounts (
+                        id, name, color, notes, is_default, chrome_profile_mode,
+                        chrome_user_data_dir, chrome_profile_directory, enabled_platforms_json,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, 1, 'isolated_dir', ?5, NULL, ?6, ?7, ?8)",
+                    params![
+                        DEFAULT_ACCOUNT_ID,
+                        "默认账号",
+                        default_account_color(),
+                        "默认主创作者工作区（兼容历史所有作品与模板）",
+                        default_profile_dir,
+                        enabled_json,
+                        now,
+                        now,
+                    ],
+                )?;
+
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                    params![Utc::now().to_rfc3339()],
+                )?;
+            }
+
+            if current_version < 3 {
+                let added_dispatch_mode =
+                    !Self::column_exists(conn, "publish_jobs", "dispatch_mode")?;
+                if added_dispatch_mode {
+                    conn.execute(
+                        "ALTER TABLE publish_jobs ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'concurrent'",
+                        [],
+                    )?;
+                    // Backfill pre-v3 rows created under the legacy staggered serial queue
+                    conn.execute(
+                        "UPDATE publish_jobs SET dispatch_mode = 'staggered' WHERE stagger_seconds > 0",
+                        [],
+                    )?;
+                }
+
+                conn.execute_batch(
+                    "
+                    CREATE INDEX IF NOT EXISTS idx_publish_jobs_account_platform_status
+                        ON publish_jobs(account_id, platform, status, created_at ASC);
+                    ",
+                )?;
+
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                    params![Utc::now().to_rfc3339()],
+                )?;
+            }
+
             Ok(())
         })
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn ensure_default_settings(&self, default_media_dir: &Path) -> AppResult<()> {
@@ -207,6 +346,7 @@ impl Database {
 
             let demo1 = Work {
                 id: "work-demo-01".to_string(),
+                account_id: DEFAULT_ACCOUNT_ID.to_string(),
                 external_id: Some("demo-mac-mini-m4-workflow".to_string()),
                 status: WorkStatus::Ready,
                 common: WorkCommon {
@@ -256,7 +396,7 @@ impl Database {
                         dynamic_text: Some("新片上线！把 Mac mini M4 剪辑 + 五平台自动填充的全流程完整录了一遍，记得点赞收藏防走丢～".to_string()),
                         collection: Some("创作者效率工具箱".to_string()),
                         allow_reprint: Some(false),
-                        no_watermark: Some(true),
+                        no_watermark: Some(false),
                         open_subtitle: Some(true),
                         enable_chapters: Some(true),
                         activity_tag: Some("我的年度效率神器".to_string()),
@@ -328,6 +468,7 @@ impl Database {
                         visibility: Some("public".to_string()),
                         allow_download: Some(false),
                         allow_duet: Some(true),
+                        enable_chapters: Some(true),
                         scheduled_at: None,
                     },
                 },
@@ -357,6 +498,7 @@ impl Database {
 
             let demo2 = Work {
                 id: "work-demo-02".to_string(),
+                account_id: DEFAULT_ACCOUNT_ID.to_string(),
                 external_id: Some("demo-local-workflow-2min".to_string()),
                 status: WorkStatus::Partial,
                 common: WorkCommon {
@@ -403,7 +545,7 @@ impl Database {
                         dynamic_text: Some("发片不再机械复制粘贴！分享我的本地多平台发布工作流～".to_string()),
                         collection: Some("创作者效率工具箱".to_string()),
                         allow_reprint: Some(false),
-                        no_watermark: Some(true),
+                        no_watermark: Some(false),
                         open_subtitle: Some(true),
                         enable_chapters: Some(true),
                         activity_tag: None,
@@ -453,6 +595,7 @@ impl Database {
                         visibility: Some("public".to_string()),
                         allow_download: Some(false),
                         allow_duet: Some(true),
+                        enable_chapters: Some(true),
                         scheduled_at: None,
                     },
                 },
@@ -468,6 +611,7 @@ impl Database {
 
             let tpl1 = TemplatePreset {
                 id: "tpl-demo-tech".to_string(),
+                account_id: DEFAULT_ACCOUNT_ID.to_string(),
                 name: "科技数码评测标准模板".to_string(),
                 description: Some("适用于长视频深度测评与效率工具分享，自动带入 B站科技分区、原创声明及固定简介尾巴。".to_string()),
                 tags: vec![
@@ -482,7 +626,7 @@ impl Database {
                         "copyright": "original",
                         "category": ["科技", "数码"],
                         "allowReprint": false,
-                        "noWatermark": true,
+                        "noWatermark": false,
                         "openSubtitle": true,
                         "enableChapters": true
                     },
@@ -515,6 +659,7 @@ impl Database {
 
             let tpl2 = TemplatePreset {
                 id: "tpl-demo-tutorial".to_string(),
+                account_id: DEFAULT_ACCOUNT_ID.to_string(),
                 name: "AI 与效率教程模板".to_string(),
                 description: Some("适用于软件教程、AI 实战演示类视频，预设软件应用分类与干货标签组。".to_string()),
                 tags: vec![
@@ -563,14 +708,20 @@ impl Database {
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let publish_states_json = serde_json::to_string(&work.publish_states)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        let account_id = if work.account_id.trim().is_empty() {
+            DEFAULT_ACCOUNT_ID
+        } else {
+            work.account_id.trim()
+        };
 
         conn.execute(
             "INSERT INTO works (
-                id, external_id, status, title, common_json, platforms_json,
+                id, account_id, external_id, status, title, common_json, platforms_json,
                 publish_states_json, notes, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 work.id,
+                account_id,
                 work.external_id,
                 work.status.as_str(),
                 work.common.title,
@@ -592,20 +743,27 @@ impl Database {
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let publish_states_json = serde_json::to_string(&work.publish_states)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        let account_id = if work.account_id.trim().is_empty() {
+            DEFAULT_ACCOUNT_ID
+        } else {
+            work.account_id.trim()
+        };
 
         conn.execute(
             "UPDATE works SET
-                external_id = ?2,
-                status = ?3,
-                title = ?4,
-                common_json = ?5,
-                platforms_json = ?6,
-                publish_states_json = ?7,
-                notes = ?8,
-                updated_at = ?9
+                account_id = ?2,
+                external_id = ?3,
+                status = ?4,
+                title = ?5,
+                common_json = ?6,
+                platforms_json = ?7,
+                publish_states_json = ?8,
+                notes = ?9,
+                updated_at = ?10
              WHERE id = ?1",
             params![
                 work.id,
+                account_id,
                 work.external_id,
                 work.status.as_str(),
                 work.common.title,
@@ -621,14 +779,18 @@ impl Database {
 
     fn row_to_work(row: &rusqlite::Row<'_>) -> rusqlite::Result<Work> {
         let id: String = row.get(0)?;
-        let external_id: Option<String> = row.get(1)?;
-        let status_str: String = row.get(2)?;
-        let common_json: String = row.get(3)?;
-        let platforms_json: String = row.get(4)?;
-        let publish_states_json: String = row.get(5)?;
-        let notes: Option<String> = row.get(6)?;
-        let created_at: String = row.get(7)?;
-        let updated_at: String = row.get(8)?;
+        let account_id: String = row
+            .get::<_, Option<String>>(1)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+        let external_id: Option<String> = row.get(2)?;
+        let status_str: String = row.get(3)?;
+        let common_json: String = row.get(4)?;
+        let platforms_json: String = row.get(5)?;
+        let publish_states_json: String = row.get(6)?;
+        let notes: Option<String> = row.get(7)?;
+        let created_at: String = row.get(8)?;
+        let updated_at: String = row.get(9)?;
 
         let status = WorkStatus::from_str(&status_str).unwrap_or(WorkStatus::Draft);
         let common: WorkCommon = serde_json::from_str(&common_json).unwrap_or_default();
@@ -638,6 +800,7 @@ impl Database {
 
         Ok(Work {
             id,
+            account_id,
             external_id,
             status,
             common,
@@ -676,7 +839,7 @@ impl Database {
     pub fn list_all_works(&self) -> AppResult<Vec<Work>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, external_id, status, common_json, platforms_json,
+                "SELECT id, account_id, external_id, status, common_json, platforms_json,
                         publish_states_json, notes, created_at, updated_at
                  FROM works
                  ORDER BY updated_at DESC, created_at DESC",
@@ -724,6 +887,22 @@ impl Database {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> AppResult<WorksListResponse> {
+        self.list_works_scoped(None, q, status, platform, limit, offset)
+    }
+
+    pub fn list_works_scoped(
+        &self,
+        account_id: Option<String>,
+        q: Option<String>,
+        status: Option<String>,
+        platform: Option<String>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> AppResult<WorksListResponse> {
+        let account_filter = account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "all");
+
         let platform_filter = match platform {
             Some(p) if !p.trim().is_empty() && p.trim() != "all" => {
                 Some(PlatformId::from_str(&p).map_err(AppError::BadRequest)?)
@@ -741,14 +920,15 @@ impl Database {
 
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, external_id, status, common_json, platforms_json,
+                "SELECT id, account_id, external_id, status, common_json, platforms_json,
                         publish_states_json, notes, created_at, updated_at
                  FROM works
+                 WHERE (?1 IS NULL OR account_id = ?1)
                  ORDER BY updated_at DESC, created_at DESC",
             )?;
 
             let mut all_works = Vec::new();
-            let rows = stmt.query_map([], Self::row_to_work)?;
+            let rows = stmt.query_map(params![account_filter], Self::row_to_work)?;
             for row in rows {
                 all_works.push(row?);
             }
@@ -828,7 +1008,7 @@ impl Database {
         self.with_conn(|conn| {
             let work = conn
                 .query_row(
-                    "SELECT id, external_id, status, common_json, platforms_json,
+                    "SELECT id, account_id, external_id, status, common_json, platforms_json,
                             publish_states_json, notes, created_at, updated_at
                      FROM works WHERE id = ?1",
                     params![id],
@@ -851,6 +1031,11 @@ impl Database {
             Some(ps) => Self::merge_struct(&WorkPublishStates::default(), ps, "publishStates")?,
             None => WorkPublishStates::default(),
         };
+        let account_id = req
+            .account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
 
         let initial_status = req.status.unwrap_or_else(|| {
             if common.title.trim().is_empty() {
@@ -862,6 +1047,7 @@ impl Database {
 
         let mut work = Work {
             id: format!("work-{}", Uuid::new_v4().simple()),
+            account_id,
             external_id: req.external_id.filter(|s| !s.trim().is_empty()),
             status: initial_status,
             common,
@@ -883,7 +1069,7 @@ impl Database {
         self.with_conn(|conn| {
             let mut work = conn
                 .query_row(
-                    "SELECT id, external_id, status, common_json, platforms_json,
+                    "SELECT id, account_id, external_id, status, common_json, platforms_json,
                             publish_states_json, notes, created_at, updated_at
                      FROM works WHERE id = ?1",
                     params![id],
@@ -892,6 +1078,22 @@ impl Database {
                 .optional()?
                 .ok_or_else(|| AppError::NotFound(format!("Work not found: {id}")))?;
 
+            if let Some(account_id) = req.account_id {
+                let trimmed = account_id.trim();
+                if !trimmed.is_empty() && trimmed != work.account_id {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM accounts WHERE id = ?1",
+                            params![trimmed],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_none() {
+                        return Err(AppError::NotFound(format!("Account not found: {trimmed}")));
+                    }
+                    work.account_id = trimmed.to_string();
+                }
+            }
             if let Some(ext_id) = req.external_id {
                 work.external_id = ext_id.filter(|s| !s.trim().is_empty());
             }
@@ -967,7 +1169,7 @@ impl Database {
         self.with_conn(|conn| {
             let mut work = conn
                 .query_row(
-                    "SELECT id, external_id, status, common_json, platforms_json,
+                    "SELECT id, account_id, external_id, status, common_json, platforms_json,
                             publish_states_json, notes, created_at, updated_at
                      FROM works WHERE id = ?1",
                     params![id],
@@ -1024,7 +1226,7 @@ impl Database {
                 if report.id.is_none() {
                     report.id = Some(format!("log-{}", Uuid::new_v4().simple()));
                 }
-                Self::insert_log_conn(conn, &report)?;
+                Self::insert_log_conn(conn, &report, &work.account_id)?;
                 Some(report)
             } else {
                 None
@@ -1049,7 +1251,7 @@ impl Database {
         self.with_conn(|conn| {
             let existing = conn
                 .query_row(
-                    "SELECT id, external_id, status, common_json, platforms_json,
+                    "SELECT id, account_id, external_id, status, common_json, platforms_json,
                             publish_states_json, notes, created_at, updated_at
                      FROM works WHERE external_id = ?1",
                     params![external_id],
@@ -1082,6 +1284,7 @@ impl Database {
                 };
                 let mut work = Work {
                     id: format!("work-{}", Uuid::new_v4().simple()),
+                    account_id: DEFAULT_ACCOUNT_ID.to_string(),
                     external_id: Some(external_id.to_string()),
                     status: status.unwrap_or_else(|| {
                         if common.title.trim().is_empty() {
@@ -1111,14 +1314,20 @@ impl Database {
             serde_json::to_string(&tpl.tags).map_err(|e| AppError::Internal(e.to_string()))?;
         let platforms_json = serde_json::to_string(&tpl.default_platforms)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        let account_id = if tpl.account_id.trim().is_empty() {
+            DEFAULT_ACCOUNT_ID
+        } else {
+            tpl.account_id.trim()
+        };
 
         conn.execute(
             "INSERT INTO templates (
-                id, name, description, tags_json, description_footer,
+                id, account_id, name, description, tags_json, description_footer,
                 default_platforms_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 tpl.id,
+                account_id,
                 tpl.name,
                 tpl.description,
                 tags_json,
@@ -1133,13 +1342,17 @@ impl Database {
 
     fn row_to_template(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplatePreset> {
         let id: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let description: Option<String> = row.get(2)?;
-        let tags_json: String = row.get(3)?;
-        let description_footer: Option<String> = row.get(4)?;
-        let platforms_json: String = row.get(5)?;
-        let created_at: String = row.get(6)?;
-        let updated_at: String = row.get(7)?;
+        let account_id: String = row
+            .get::<_, Option<String>>(1)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+        let name: String = row.get(2)?;
+        let description: Option<String> = row.get(3)?;
+        let tags_json: String = row.get(4)?;
+        let description_footer: Option<String> = row.get(5)?;
+        let platforms_json: String = row.get(6)?;
+        let created_at: String = row.get(7)?;
+        let updated_at: String = row.get(8)?;
 
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         let default_platforms: Value =
@@ -1147,6 +1360,7 @@ impl Database {
 
         Ok(TemplatePreset {
             id,
+            account_id,
             name,
             description,
             tags,
@@ -1158,15 +1372,23 @@ impl Database {
     }
 
     pub fn list_templates(&self) -> AppResult<Vec<TemplatePreset>> {
+        self.list_templates_scoped(None)
+    }
+
+    pub fn list_templates_scoped(&self, account_id: Option<String>) -> AppResult<Vec<TemplatePreset>> {
+        let account_filter = account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "all");
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, description, tags_json, description_footer,
+                "SELECT id, account_id, name, description, tags_json, description_footer,
                         default_platforms_json, created_at, updated_at
                  FROM templates
+                 WHERE (?1 IS NULL OR account_id = ?1)
                  ORDER BY updated_at DESC, created_at DESC",
             )?;
             let mut items = Vec::new();
-            for row in stmt.query_map([], Self::row_to_template)? {
+            for row in stmt.query_map(params![account_filter], Self::row_to_template)? {
                 items.push(row?);
             }
             Ok(items)
@@ -1176,7 +1398,7 @@ impl Database {
     pub fn get_template(&self, id: &str) -> AppResult<TemplatePreset> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, name, description, tags_json, description_footer,
+                "SELECT id, account_id, name, description, tags_json, description_footer,
                         default_platforms_json, created_at, updated_at
                  FROM templates WHERE id = ?1",
                 params![id],
@@ -1192,15 +1414,21 @@ impl Database {
             serde_json::to_string(&tpl.tags).map_err(|e| AppError::Internal(e.to_string()))?;
         let platforms_json = serde_json::to_string(&tpl.default_platforms)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        let account_id = if tpl.account_id.trim().is_empty() {
+            DEFAULT_ACCOUNT_ID
+        } else {
+            tpl.account_id.trim()
+        };
 
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO templates (
-                    id, name, description, tags_json, description_footer,
+                    id, account_id, name, description, tags_json, description_footer,
                     default_platforms_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     tpl.id,
+                    account_id,
                     tpl.name,
                     tpl.description,
                     tags_json,
@@ -1230,9 +1458,15 @@ impl Database {
                 ))
             }
         };
+        let account_id = req
+            .account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
 
         let tpl = TemplatePreset {
             id: format!("tpl-{}", Uuid::new_v4().simple()),
+            account_id,
             name: req.name.trim().to_string(),
             description: req.description,
             tags: req.tags,
@@ -1256,7 +1490,7 @@ impl Database {
         self.with_conn(|conn| {
             let mut tpl = conn
                 .query_row(
-                    "SELECT id, name, description, tags_json, description_footer,
+                    "SELECT id, account_id, name, description, tags_json, description_footer,
                             default_platforms_json, created_at, updated_at
                      FROM templates WHERE id = ?1",
                     params![id],
@@ -1332,7 +1566,7 @@ impl Database {
 
     // ---------------- Fill Logs ----------------
 
-    fn insert_log_conn(conn: &Connection, report: &FillReport) -> AppResult<()> {
+    fn insert_log_conn(conn: &Connection, report: &FillReport, account_id: &str) -> AppResult<()> {
         let id = report
             .id
             .clone()
@@ -1340,14 +1574,20 @@ impl Database {
         let steps_json =
             serde_json::to_string(&report.steps).map_err(|e| AppError::Internal(e.to_string()))?;
         let created_at = Utc::now().to_rfc3339();
+        let resolved_account = if account_id.trim().is_empty() {
+            DEFAULT_ACCOUNT_ID
+        } else {
+            account_id.trim()
+        };
 
         conn.execute(
             "INSERT INTO fill_logs (
-                id, work_id, platform, started_at, finished_at,
+                id, account_id, work_id, platform, started_at, finished_at,
                 success_count, warning_count, error_count, steps_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
+                resolved_account,
                 report.work_id,
                 report.platform.as_str(),
                 report.started_at,
@@ -1376,7 +1616,15 @@ impl Database {
         }
 
         self.with_conn(|conn| {
-            Self::insert_log_conn(conn, &report)?;
+            let acc_id: String = conn
+                .query_row(
+                    "SELECT account_id FROM works WHERE id = ?1",
+                    params![report.work_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+            Self::insert_log_conn(conn, &report, &acc_id)?;
             Ok(report)
         })
     }
@@ -1387,6 +1635,19 @@ impl Database {
         platform: Option<String>,
         limit: Option<usize>,
     ) -> AppResult<Vec<FillReport>> {
+        self.list_logs_scoped(None, work_id, platform, limit)
+    }
+
+    pub fn list_logs_scoped(
+        &self,
+        account_id: Option<String>,
+        work_id: Option<String>,
+        platform: Option<String>,
+        limit: Option<usize>,
+    ) -> AppResult<Vec<FillReport>> {
+        let account_filter = account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "all");
         let platform_str = match platform {
             Some(p) if !p.trim().is_empty() && p.trim() != "all" => Some(
                 PlatformId::from_str(&p)
@@ -1404,39 +1665,44 @@ impl Database {
                 "SELECT id, work_id, platform, started_at, finished_at,
                         success_count, warning_count, error_count, steps_json
                  FROM fill_logs
-                 WHERE (?1 IS NULL OR work_id = ?1)
-                   AND (?2 IS NULL OR platform = ?2)
+                 WHERE (?1 IS NULL OR account_id = ?1)
+                   AND (?2 IS NULL OR work_id = ?2)
+                   AND (?3 IS NULL OR platform = ?3)
                  ORDER BY created_at DESC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )?;
 
             let mut logs = Vec::new();
-            let rows = stmt.query_map(params![work_id_clean, platform_str, max_rows], |row| {
-                let id: String = row.get(0)?;
-                let work_id: String = row.get(1)?;
-                let platform_s: String = row.get(2)?;
-                let started_at: String = row.get(3)?;
-                let finished_at: String = row.get(4)?;
-                let success_count: u32 = row.get(5)?;
-                let warning_count: u32 = row.get(6)?;
-                let error_count: u32 = row.get(7)?;
-                let steps_json: String = row.get(8)?;
+            let rows = stmt.query_map(
+                params![account_filter, work_id_clean, platform_str, max_rows],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let work_id: String = row.get(1)?;
+                    let platform_s: String = row.get(2)?;
+                    let started_at: String = row.get(3)?;
+                    let finished_at: String = row.get(4)?;
+                    let success_count: u32 = row.get(5)?;
+                    let warning_count: u32 = row.get(6)?;
+                    let error_count: u32 = row.get(7)?;
+                    let steps_json: String = row.get(8)?;
 
-                let platform = PlatformId::from_str(&platform_s).unwrap_or(PlatformId::Bilibili);
-                let steps = serde_json::from_str(&steps_json).unwrap_or_default();
+                    let platform =
+                        PlatformId::from_str(&platform_s).unwrap_or(PlatformId::Bilibili);
+                    let steps = serde_json::from_str(&steps_json).unwrap_or_default();
 
-                Ok(FillReport {
-                    id: Some(id),
-                    work_id,
-                    platform,
-                    started_at,
-                    finished_at,
-                    success_count,
-                    warning_count,
-                    error_count,
-                    steps,
-                })
-            })?;
+                    Ok(FillReport {
+                        id: Some(id),
+                        work_id,
+                        platform,
+                        started_at,
+                        finished_at,
+                        success_count,
+                        warning_count,
+                        error_count,
+                        steps,
+                    })
+                },
+            )?;
 
             for row in rows {
                 logs.push(row?);
@@ -1526,6 +1792,867 @@ impl Database {
                 params![json, Utc::now().to_rfc3339()],
             )?;
             Ok(updated)
+        })
+    }
+
+    // ---------------- Multi-Account Workspaces ----------------
+
+    fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+        let id: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let color: String = row.get(2)?;
+        let notes: Option<String> = row.get(3)?;
+        let is_default_int: i64 = row.get(4)?;
+        let mode_str: String = row.get(5)?;
+        let chrome_user_data_dir: String = row.get(6)?;
+        let chrome_profile_directory: Option<String> = row.get(7)?;
+        let enabled_json: String = row.get(8)?;
+        let created_at: String = row.get(9)?;
+        let updated_at: String = row.get(10)?;
+
+        let chrome_profile_mode =
+            ChromeProfileMode::from_str(&mode_str).unwrap_or(ChromeProfileMode::IsolatedDir);
+        let enabled_platforms: Vec<PlatformId> =
+            serde_json::from_str(&enabled_json).unwrap_or_else(|_| default_enabled_platforms());
+
+        Ok(Account {
+            id,
+            name,
+            color,
+            notes,
+            is_default: is_default_int != 0,
+            chrome_profile_mode,
+            chrome_user_data_dir,
+            chrome_profile_directory,
+            enabled_platforms,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn list_accounts(&self) -> AppResult<Vec<Account>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, color, notes, is_default, chrome_profile_mode,
+                        chrome_user_data_dir, chrome_profile_directory, enabled_platforms_json,
+                        created_at, updated_at
+                 FROM accounts
+                 ORDER BY is_default DESC, created_at ASC",
+            )?;
+            let mut items = Vec::new();
+            for row in stmt.query_map([], Self::row_to_account)? {
+                items.push(row?);
+            }
+            Ok(items)
+        })
+    }
+
+    pub fn get_account(&self, id: &str) -> AppResult<Account> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, name, color, notes, is_default, chrome_profile_mode,
+                        chrome_user_data_dir, chrome_profile_directory, enabled_platforms_json,
+                        created_at, updated_at
+                 FROM accounts WHERE id = ?1",
+                params![id],
+                Self::row_to_account,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("Account not found: {id}")))
+        })
+    }
+
+    pub fn create_account(&self, req: CreateAccountRequest) -> AppResult<Account> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(AppError::BadRequest("账号名称不能为空".to_string()));
+        }
+
+        let id = format!("acc-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = Utc::now().to_rfc3339();
+        let color = req
+            .color
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_account_color);
+        let notes = req
+            .notes
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mode = req.chrome_profile_mode.unwrap_or_default();
+        let chrome_user_data_dir = req
+            .chrome_user_data_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                default_account_profile_dir(&id)
+                    .to_string_lossy()
+                    .to_string()
+            });
+        let chrome_profile_directory = req
+            .chrome_profile_directory
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let enabled_platforms = req
+            .enabled_platforms
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(default_enabled_platforms);
+        let is_default = req.is_default.unwrap_or(false);
+
+        let enabled_json = serde_json::to_string(&enabled_platforms)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let acc = Account {
+            id: id.clone(),
+            name,
+            color,
+            notes,
+            is_default,
+            chrome_profile_mode: mode,
+            chrome_user_data_dir,
+            chrome_profile_directory,
+            enabled_platforms,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        self.with_conn(|conn| {
+            if acc.is_default {
+                conn.execute("UPDATE accounts SET is_default = 0", [])?;
+            }
+            conn.execute(
+                "INSERT INTO accounts (
+                    id, name, color, notes, is_default, chrome_profile_mode,
+                    chrome_user_data_dir, chrome_profile_directory, enabled_platforms_json,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    acc.id,
+                    acc.name,
+                    acc.color,
+                    acc.notes,
+                    if acc.is_default { 1 } else { 0 },
+                    acc.chrome_profile_mode.as_str(),
+                    acc.chrome_user_data_dir,
+                    acc.chrome_profile_directory,
+                    enabled_json,
+                    acc.created_at,
+                    acc.updated_at,
+                ],
+            )?;
+            Ok(acc)
+        })
+    }
+
+    pub fn patch_account(&self, id: &str, req: PatchAccountRequest) -> AppResult<Account> {
+        self.with_conn(|conn| {
+            let mut acc = conn
+                .query_row(
+                    "SELECT id, name, color, notes, is_default, chrome_profile_mode,
+                            chrome_user_data_dir, chrome_profile_directory, enabled_platforms_json,
+                            created_at, updated_at
+                     FROM accounts WHERE id = ?1",
+                    params![id],
+                    Self::row_to_account,
+                )
+                .optional()?
+                .ok_or_else(|| AppError::NotFound(format!("Account not found: {id}")))?;
+
+            if let Some(name) = req.name {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::BadRequest("账号名称不能为空".to_string()));
+                }
+                acc.name = trimmed.to_string();
+            }
+            if let Some(color) = req.color {
+                let trimmed = color.trim();
+                if !trimmed.is_empty() {
+                    acc.color = trimmed.to_string();
+                }
+            }
+            if let Some(notes) = req.notes {
+                acc.notes = notes
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if let Some(mode) = req.chrome_profile_mode {
+                acc.chrome_profile_mode = mode;
+            }
+            if let Some(dir) = req.chrome_user_data_dir {
+                let trimmed = dir.trim();
+                if !trimmed.is_empty() {
+                    acc.chrome_user_data_dir = trimmed.to_string();
+                }
+            }
+            if let Some(profile_dir) = req.chrome_profile_directory {
+                acc.chrome_profile_directory = profile_dir
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if let Some(enabled) = req.enabled_platforms {
+                if !enabled.is_empty() {
+                    acc.enabled_platforms = enabled;
+                }
+            }
+            if let Some(true) = req.is_default {
+                conn.execute("UPDATE accounts SET is_default = 0", [])?;
+                acc.is_default = true;
+            }
+
+            acc.updated_at = Utc::now().to_rfc3339();
+            let enabled_json = serde_json::to_string(&acc.enabled_platforms)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+
+            conn.execute(
+                "UPDATE accounts SET
+                    name = ?2,
+                    color = ?3,
+                    notes = ?4,
+                    is_default = ?5,
+                    chrome_profile_mode = ?6,
+                    chrome_user_data_dir = ?7,
+                    chrome_profile_directory = ?8,
+                    enabled_platforms_json = ?9,
+                    updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    acc.id,
+                    acc.name,
+                    acc.color,
+                    acc.notes,
+                    if acc.is_default { 1 } else { 0 },
+                    acc.chrome_profile_mode.as_str(),
+                    acc.chrome_user_data_dir,
+                    acc.chrome_profile_directory,
+                    enabled_json,
+                    acc.updated_at,
+                ],
+            )?;
+            Ok(acc)
+        })
+    }
+
+    pub fn delete_account(&self, id: &str) -> AppResult<bool> {
+        self.with_conn(|conn| {
+            let total: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+            if total <= 1 {
+                return Err(AppError::BadRequest(
+                    "至少需要保留一个创作者账号工作区".to_string(),
+                ));
+            }
+            let target = conn
+                .query_row(
+                    "SELECT id, name, color, notes, is_default, chrome_profile_mode,
+                            chrome_user_data_dir, chrome_profile_directory, enabled_platforms_json,
+                            created_at, updated_at
+                     FROM accounts WHERE id = ?1",
+                    params![id],
+                    Self::row_to_account,
+                )
+                .optional()?
+                .ok_or_else(|| AppError::NotFound(format!("Account not found: {id}")))?;
+
+            let fallback_id: String = conn.query_row(
+                "SELECT id FROM accounts WHERE id != ?1 ORDER BY is_default DESC, created_at ASC LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )?;
+
+            // Reassign any remaining works/templates/logs to fallback account so data is never silently lost
+            conn.execute(
+                "UPDATE works SET account_id = ?2 WHERE account_id = ?1",
+                params![id, fallback_id],
+            )?;
+            conn.execute(
+                "UPDATE templates SET account_id = ?2 WHERE account_id = ?1",
+                params![id, fallback_id],
+            )?;
+            conn.execute(
+                "UPDATE fill_logs SET account_id = ?2 WHERE account_id = ?1",
+                params![id, fallback_id],
+            )?;
+            conn.execute("DELETE FROM publish_jobs WHERE account_id = ?1", params![id])?;
+            conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+
+            if target.is_default {
+                conn.execute(
+                    "UPDATE accounts SET is_default = 1 WHERE id = ?1",
+                    params![fallback_id],
+                )?;
+            }
+
+            Ok(true)
+        })
+    }
+
+    // ---------------- Multi-Platform Auto-Publish Queue ----------------
+
+    fn row_to_publish_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublishJob> {
+        let id: String = row.get(0)?;
+        let account_id: String = row.get(1)?;
+        let work_id: String = row.get(2)?;
+        let work_title: String = row.get(3)?;
+        let platform_str: String = row.get(4)?;
+        let mode_str: String = row.get(5)?;
+        let dispatch_mode_str: String = row.get(6)?;
+        let status_str: String = row.get(7)?;
+        let stage_message: String = row.get(8)?;
+        let attention_reason: Option<String> = row.get(9)?;
+        let error_message: Option<String> = row.get(10)?;
+        let tab_id: Option<i64> = row.get(11)?;
+        let published_url: Option<String> = row.get(12)?;
+        let fill_report_json: Option<String> = row.get(13)?;
+        let run_after: Option<String> = row.get(14)?;
+        let stagger_seconds: u32 = row.get(15)?;
+        let started_at: Option<String> = row.get(16)?;
+        let finished_at: Option<String> = row.get(17)?;
+        let created_at: String = row.get(18)?;
+        let updated_at: String = row.get(19)?;
+
+        let platform = PlatformId::from_str(&platform_str).unwrap_or(PlatformId::Bilibili);
+        let mode = PublishJobMode::from_str(&mode_str).unwrap_or(PublishJobMode::Review);
+        let dispatch_mode = PublishDispatchMode::from_str(&dispatch_mode_str)
+            .unwrap_or(PublishDispatchMode::Concurrent);
+        let status = PublishJobStatus::from_str(&status_str).unwrap_or(PublishJobStatus::Queued);
+        let fill_report = fill_report_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<FillReport>(s).ok());
+
+        Ok(PublishJob {
+            id,
+            account_id,
+            work_id,
+            work_title,
+            platform,
+            mode,
+            dispatch_mode,
+            status,
+            stage_message,
+            attention_reason,
+            error_message,
+            tab_id,
+            published_url,
+            fill_report,
+            run_after,
+            stagger_seconds,
+            started_at,
+            finished_at,
+            created_at,
+            updated_at,
+        })
+    }
+
+    const PUBLISH_JOB_SELECT: &'static str = "
+        SELECT id, account_id, work_id, work_title, platform, mode, dispatch_mode, status,
+               stage_message, attention_reason, error_message, tab_id, published_url,
+               fill_report_json, run_after, stagger_seconds, started_at, finished_at,
+               created_at, updated_at
+        FROM publish_jobs
+    ";
+
+    pub fn list_publish_jobs(
+        &self,
+        account_id: Option<String>,
+        work_id: Option<String>,
+        status: Option<String>,
+        limit: Option<usize>,
+    ) -> AppResult<Vec<PublishJob>> {
+        let account_filter = account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "all");
+        let work_filter = work_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let status_filter = match status {
+            Some(s) if !s.trim().is_empty() && s.trim() != "all" => Some(
+                PublishJobStatus::from_str(&s)
+                    .map_err(AppError::BadRequest)?
+                    .as_str()
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        let max_rows = limit.unwrap_or(200).clamp(1, 500) as i64;
+
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{} WHERE (?1 IS NULL OR account_id = ?1)
+                   AND (?2 IS NULL OR work_id = ?2)
+                   AND (?3 IS NULL OR status = ?3)
+                 ORDER BY created_at DESC
+                 LIMIT ?4",
+                Self::PUBLISH_JOB_SELECT
+            ))?;
+            let mut items = Vec::new();
+            for row in stmt.query_map(
+                params![account_filter, work_filter, status_filter, max_rows],
+                Self::row_to_publish_job,
+            )? {
+                items.push(row?);
+            }
+            Ok(items)
+        })
+    }
+
+    pub fn get_publish_job(&self, id: &str) -> AppResult<PublishJob> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                &format!("{} WHERE id = ?1", Self::PUBLISH_JOB_SELECT),
+                params![id],
+                Self::row_to_publish_job,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("Publish job not found: {id}")))
+        })
+    }
+
+    pub fn enqueue_publish_jobs(
+        &self,
+        req: EnqueuePublishJobsRequest,
+    ) -> AppResult<EnqueuePublishJobsResponse> {
+        if req.work_ids.is_empty() {
+            return Err(AppError::BadRequest("请至少选择一个作品加入发布队列".to_string()));
+        }
+
+        let mode = req.mode.unwrap_or(PublishJobMode::Review);
+        let dispatch_mode = match req.dispatch_mode {
+            Some(m) => m,
+            None => match req.stagger_seconds {
+                Some(s) if s > 0 => PublishDispatchMode::Staggered,
+                _ => PublishDispatchMode::Concurrent,
+            },
+        };
+        let stagger_seconds = match dispatch_mode {
+            PublishDispatchMode::Concurrent => 0,
+            PublishDispatchMode::Staggered => req.stagger_seconds.unwrap_or(30).clamp(5, 3600),
+        };
+        let initial_stage_message = match dispatch_mode {
+            PublishDispatchMode::Concurrent => "已加入并发队列，等待调度…".to_string(),
+            PublishDispatchMode::Staggered => "已加入错峰串行队列，等待调度…".to_string(),
+        };
+        let explicit_account = req
+            .account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let start_after = req
+            .start_after
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        self.with_conn(|conn| {
+            let mut created_jobs = Vec::new();
+            let mut skipped = Vec::new();
+
+            for work_id in &req.work_ids {
+                let work = match conn
+                    .query_row(
+                        "SELECT id, account_id, external_id, status, common_json, platforms_json,
+                                publish_states_json, notes, created_at, updated_at
+                         FROM works WHERE id = ?1",
+                        params![work_id],
+                        Self::row_to_work,
+                    )
+                    .optional()?
+                {
+                    Some(w) => w,
+                    None => {
+                        for p in req
+                            .platforms
+                            .as_deref()
+                            .unwrap_or(&PlatformId::ALL)
+                        {
+                            skipped.push(SkippedPublishJobItem {
+                                work_id: work_id.clone(),
+                                platform: *p,
+                                reason: "作品不存在".to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                };
+
+                let target_account_id = explicit_account
+                    .clone()
+                    .unwrap_or_else(|| work.account_id.clone());
+
+                let platforms_to_run: Vec<PlatformId> = match &req.platforms {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => PlatformId::ALL
+                        .iter()
+                        .copied()
+                        .filter(|p| work.publish_states.get(*p).status != PublishStatus::Published)
+                        .collect(),
+                };
+
+                if platforms_to_run.is_empty() {
+                    skipped.push(SkippedPublishJobItem {
+                        work_id: work.id.clone(),
+                        platform: PlatformId::Bilibili,
+                        reason: "该作品全部平台已发布".to_string(),
+                    });
+                    continue;
+                }
+
+                for platform in platforms_to_run {
+                    let existing_active: Option<String> = conn
+                        .query_row(
+                            "SELECT id FROM publish_jobs
+                             WHERE account_id = ?1 AND work_id = ?2 AND platform = ?3
+                               AND status IN ('queued','launching','uploading','waiting_parse','filling','publishing')
+                             LIMIT 1",
+                            params![target_account_id, work.id, platform.as_str()],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+
+                    if existing_active.is_some() {
+                        skipped.push(SkippedPublishJobItem {
+                            work_id: work.id.clone(),
+                            platform,
+                            reason: "队列中已存在该作品的同平台执行任务".to_string(),
+                        });
+                        continue;
+                    }
+
+                    let now = Utc::now().to_rfc3339();
+                    let job = PublishJob {
+                        id: format!("job-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                        account_id: target_account_id.clone(),
+                        work_id: work.id.clone(),
+                        work_title: if work.common.title.trim().is_empty() {
+                            "未命名作品".to_string()
+                        } else {
+                            work.common.title.clone()
+                        },
+                        platform,
+                        mode,
+                        dispatch_mode,
+                        status: PublishJobStatus::Queued,
+                        stage_message: initial_stage_message.clone(),
+                        attention_reason: None,
+                        error_message: None,
+                        tab_id: None,
+                        published_url: None,
+                        fill_report: None,
+                        run_after: start_after.clone(),
+                        stagger_seconds,
+                        started_at: None,
+                        finished_at: None,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    };
+
+                    conn.execute(
+                        "INSERT INTO publish_jobs (
+                            id, account_id, work_id, work_title, platform, mode, dispatch_mode, status,
+                            stage_message, attention_reason, error_message, tab_id, published_url,
+                            fill_report_json, run_after, stagger_seconds, started_at, finished_at,
+                            created_at, updated_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                        params![
+                            job.id,
+                            job.account_id,
+                            job.work_id,
+                            job.work_title,
+                            job.platform.as_str(),
+                            job.mode.as_str(),
+                            job.dispatch_mode.as_str(),
+                            job.status.as_str(),
+                            job.stage_message,
+                            job.attention_reason,
+                            job.error_message,
+                            job.tab_id,
+                            job.published_url,
+                            Option::<String>::None,
+                            job.run_after,
+                            job.stagger_seconds,
+                            job.started_at,
+                            job.finished_at,
+                            job.created_at,
+                            job.updated_at,
+                        ],
+                    )?;
+
+                    created_jobs.push(job);
+                }
+            }
+
+            Ok(EnqueuePublishJobsResponse {
+                jobs: created_jobs,
+                skipped,
+            })
+        })
+    }
+
+    pub fn update_publish_job_progress(&self, update: JobProgressUpdate) -> AppResult<PublishJob> {
+        self.with_conn(|conn| {
+            let mut job = conn
+                .query_row(
+                    &format!("{} WHERE id = ?1", Self::PUBLISH_JOB_SELECT),
+                    params![update.job_id],
+                    Self::row_to_publish_job,
+                )
+                .optional()?
+                .ok_or_else(|| AppError::NotFound(format!("Publish job not found: {}", update.job_id)))?;
+
+            // Never let a stale extension progress frame revive an already-cancelled job
+            if job.status == PublishJobStatus::Cancelled
+                && update.status != PublishJobStatus::Cancelled
+            {
+                return Ok(job);
+            }
+
+            let now = Utc::now().to_rfc3339();
+            job.status = update.status;
+            if let Some(msg) = update.stage_message {
+                job.stage_message = msg;
+            }
+            if update.attention_reason.is_some() || !matches!(job.status, PublishJobStatus::NeedsAttention) {
+                job.attention_reason = if matches!(job.status, PublishJobStatus::NeedsAttention) {
+                    update.attention_reason
+                } else {
+                    None
+                };
+            }
+            if update.error_message.is_some() || !matches!(job.status, PublishJobStatus::Failed) {
+                job.error_message = if matches!(job.status, PublishJobStatus::Failed) {
+                    update.error_message
+                } else {
+                    None
+                };
+            }
+            if let Some(tid) = update.tab_id {
+                job.tab_id = Some(tid);
+            }
+            if let Some(url) = update.published_url {
+                if !url.trim().is_empty() {
+                    job.published_url = Some(url);
+                }
+            }
+            if let Some(report) = update.fill_report {
+                job.fill_report = Some(report);
+            }
+            if job.status.is_active() && job.started_at.is_none() {
+                job.started_at = Some(now.clone());
+            }
+            if job.status.is_terminal() {
+                job.finished_at = Some(now.clone());
+            } else {
+                job.finished_at = None;
+            }
+            job.updated_at = now;
+
+            let fill_report_json = job
+                .fill_report
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+
+            conn.execute(
+                "UPDATE publish_jobs SET
+                    status = ?2,
+                    stage_message = ?3,
+                    attention_reason = ?4,
+                    error_message = ?5,
+                    tab_id = ?6,
+                    published_url = ?7,
+                    fill_report_json = ?8,
+                    started_at = ?9,
+                    finished_at = ?10,
+                    updated_at = ?11
+                 WHERE id = ?1",
+                params![
+                    job.id,
+                    job.status.as_str(),
+                    job.stage_message,
+                    job.attention_reason,
+                    job.error_message,
+                    job.tab_id,
+                    job.published_url,
+                    fill_report_json,
+                    job.started_at,
+                    job.finished_at,
+                    job.updated_at,
+                ],
+            )?;
+
+            Ok(job)
+        })
+    }
+
+    pub fn set_next_queued_job_stagger(
+        &self,
+        account_id: &str,
+        delay_secs: i64,
+    ) -> AppResult<Option<PublishJob>> {
+        if delay_secs <= 0 {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let next = conn
+                .query_row(
+                    &format!(
+                        "{} WHERE account_id = ?1 AND status = 'queued' AND dispatch_mode = 'staggered'
+                         ORDER BY created_at ASC LIMIT 1",
+                        Self::PUBLISH_JOB_SELECT
+                    ),
+                    params![account_id],
+                    Self::row_to_publish_job,
+                )
+                .optional()?;
+
+            let Some(mut job) = next else {
+                return Ok(None);
+            };
+            let target_time = (Utc::now() + chrono::Duration::seconds(delay_secs)).to_rfc3339();
+            let should_update = job
+                .run_after
+                .as_deref()
+                .map(|existing| existing < target_time.as_str())
+                .unwrap_or(true);
+            if should_update {
+                let now = Utc::now().to_rfc3339();
+                job.run_after = Some(target_time.clone());
+                job.stage_message = format!("错峰等待中（约 {delay_secs} 秒后自动执行）…");
+                job.updated_at = now.clone();
+                conn.execute(
+                    "UPDATE publish_jobs SET run_after = ?2, stage_message = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![job.id, job.run_after, job.stage_message, now],
+                )?;
+                return Ok(Some(job));
+            }
+            Ok(None)
+        })
+    }
+
+    pub fn cancel_publish_job(&self, id: &str) -> AppResult<PublishJob> {
+        self.update_publish_job_progress(JobProgressUpdate {
+            job_id: id.to_string(),
+            status: PublishJobStatus::Cancelled,
+            stage_message: Some("用户已取消任务".to_string()),
+            ..Default::default()
+        })
+    }
+
+    pub fn retry_or_resume_publish_job(&self, id: &str, is_resume: bool) -> AppResult<PublishJob> {
+        self.with_conn(|conn| {
+            let mut job = conn
+                .query_row(
+                    &format!("{} WHERE id = ?1", Self::PUBLISH_JOB_SELECT),
+                    params![id],
+                    Self::row_to_publish_job,
+                )
+                .optional()?
+                .ok_or_else(|| AppError::NotFound(format!("Publish job not found: {id}")))?;
+
+            let now = Utc::now().to_rfc3339();
+            job.status = PublishJobStatus::Queued;
+            job.stage_message = if is_resume {
+                "人工处理完成，已重新进入队列继续执行…".to_string()
+            } else {
+                "已重新加入队列等待重试…".to_string()
+            };
+            if !is_resume {
+                job.tab_id = None;
+            }
+            job.attention_reason = None;
+            job.error_message = None;
+            job.run_after = None;
+            job.finished_at = None;
+            job.updated_at = now.clone();
+
+            conn.execute(
+                "UPDATE publish_jobs SET
+                    status = 'queued',
+                    stage_message = ?2,
+                    tab_id = ?3,
+                    attention_reason = NULL,
+                    error_message = NULL,
+                    run_after = NULL,
+                    finished_at = NULL,
+                    updated_at = ?4
+                 WHERE id = ?1",
+                params![job.id, job.stage_message, job.tab_id, now],
+            )?;
+            Ok(job)
+        })
+    }
+
+    pub fn delete_publish_job(&self, id: &str) -> AppResult<bool> {
+        self.with_conn(|conn| {
+            let changed = conn.execute("DELETE FROM publish_jobs WHERE id = ?1", params![id])?;
+            if changed == 0 {
+                return Err(AppError::NotFound(format!("Publish job not found: {id}")));
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn clear_finished_publish_jobs(&self, account_id: Option<String>) -> AppResult<usize> {
+        let account_filter = account_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "all");
+        self.with_conn(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM publish_jobs
+                 WHERE (?1 IS NULL OR account_id = ?1)
+                   AND status IN ('ready_to_publish','published','failed','cancelled')",
+                params![account_filter],
+            )?;
+            Ok(deleted)
+        })
+    }
+
+    /// On backend boot, recover any previously in-flight jobs so nothing remains wedged forever.
+    pub fn recover_inflight_jobs_on_startup(&self) -> AppResult<Vec<PublishJob>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{} WHERE status IN ('launching','uploading','waiting_parse','filling','publishing')",
+                Self::PUBLISH_JOB_SELECT
+            ))?;
+            let mut jobs = Vec::new();
+            for row in stmt.query_map([], Self::row_to_publish_job)? {
+                jobs.push(row?);
+            }
+            let now = Utc::now().to_rfc3339();
+            for job in &mut jobs {
+                job.status = PublishJobStatus::NeedsAttention;
+                job.stage_message = "桌面端已重启，任务已安全暂停".to_string();
+                job.attention_reason =
+                    Some("应用重启导致任务中断，请检查浏览器状态后点击「继续执行」或「重试」".to_string());
+                job.finished_at = Some(now.clone());
+                job.updated_at = now.clone();
+                conn.execute(
+                    "UPDATE publish_jobs SET
+                        status = 'needs_attention',
+                        stage_message = ?2,
+                        attention_reason = ?3,
+                        finished_at = ?4,
+                        updated_at = ?4
+                     WHERE id = ?1",
+                    params![job.id, job.stage_message, job.attention_reason, now],
+                )?;
+            }
+            Ok(jobs)
+        })
+    }
+
+    /// Returns one runnable job per account that currently has NO active in-flight job.
+    /// Includes both `queued` (whose `run_after` has elapsed) and `launching` (waiting for extension connect).
+    pub fn list_pending_scheduler_jobs(&self) -> AppResult<Vec<PublishJob>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{} WHERE status IN ('queued','launching','uploading','waiting_parse','filling','publishing')
+                 ORDER BY created_at ASC",
+                Self::PUBLISH_JOB_SELECT
+            ))?;
+            let mut jobs = Vec::new();
+            for row in stmt.query_map([], Self::row_to_publish_job)? {
+                jobs.push(row?);
+            }
+            Ok(jobs)
         })
     }
 }

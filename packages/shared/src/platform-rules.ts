@@ -317,7 +317,7 @@ export const PLATFORM_RULES: Record<PlatformId, PlatformRule> = {
     chaptersNote: "快手最多支持 10 个章节（视频需 ≥ 1 分钟，相邻章节间隔需 > 5 秒，单条标题 ≤ 12 字）",
     limits: {
       descriptionMax: 500,
-      maxTags: 5,
+      maxTags: 4,
       tagMaxLength: 20,
       maxChapters: 10,
       minScheduleLeadMinutes: 60,

@@ -39,6 +39,8 @@ import {
   fillVisibilitySetting,
   findControl,
   getRootDocument,
+  probeImageOrientation,
+  readPreviewImageSrc,
   RICH_EDITOR_SELECTOR,
   TEXT_INPUT_SELECTOR,
 } from "./shared";
@@ -174,11 +176,25 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
     return card.querySelector<HTMLElement>('[class*="cover-"]') ?? card;
   };
 
-  const findCoverFileInput = (modalBody: HTMLElement): HTMLInputElement | null => {
+  const findCoverFileInput = (
+    modalBody: HTMLElement,
+    avoid?: HTMLInputElement | null,
+  ): HTMLInputElement | null => {
     const scoped = queryAllDeep<HTMLInputElement>(
       '[class*="selectArea-"] input.semi-upload-hidden-input, [class*="selectArea-"] input[type="file"]',
       modalBody,
     );
+    if (avoid) {
+      // Step 2 of the wizard: step 1's selectArea can stay mounted (hidden) next to step 2's.
+      // Prefer an input that is NOT step 1's and sits in a visible selectArea.
+      const fresh = scoped.filter((i) => {
+        if (i === avoid) return false;
+        const area = i.closest<HTMLElement>('[class*="selectArea-"]');
+        return !area || isElementVisible(area);
+      });
+      const freshPrimary = fresh.find((i) => !i.className.includes("replace")) ?? fresh[0];
+      if (freshPrimary) return freshPrimary;
+    }
     const primary = scoped.find((i) => !i.className.includes("replace")) ?? scoped[0];
     if (primary) return primary;
     // Fallback: match the upload container containing "点击上传文件" (never the AI reference upload!)
@@ -214,19 +230,79 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
   const waitAndInject = async (
     modalBody: HTMLElement,
     asset: BinaryAssetPayload,
-  ): Promise<boolean> => {
+    avoid?: HTMLInputElement | null,
+  ): Promise<HTMLInputElement | null> => {
     const deadline = Date.now() + (fast ? 150 : 1500);
-    let input = findCoverFileInput(modalBody);
+    let input = findCoverFileInput(modalBody, avoid);
     while (!input && Date.now() < deadline) {
       await sleep(fast ? 15 : 80);
-      input = findCoverFileInput(modalBody);
+      input = findCoverFileInput(modalBody, avoid);
     }
-    if (!input) return false;
+    if (!input) return null;
     const ok = injectFileToInput(input, asset.bytes, asset.fileName, asset.mimeType);
-    if (!ok) return false;
+    if (!ok) return null;
     // Give Fabric.js cover canvas time to decode & render image before switching steps or clicking 完成
-    await sleep(fast ? 30 : 950);
-    return true;
+    await sleep(fast ? 30 : 1200);
+    return input;
+  };
+
+  /**
+   * After clicking `设置竖封面`, wait until the wizard has really switched to step 2 before
+   * injecting the 3:4 file (otherwise it lands in step 1's still-mounted upload area and the
+   * vertical cover stays auto-derived from the landscape image).
+   */
+  const waitForVerticalStep = async (
+    modalBody: HTMLElement,
+    step1Input: HTMLInputElement | null,
+  ): Promise<void> => {
+    const isActiveStep = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const node = el.closest<HTMLElement>('[class*="step-"]') ?? el;
+      const cls = typeof node.className === "string" ? node.className : "";
+      return (
+        /(active|current|process|selected)/i.test(cls) ||
+        node.getAttribute("aria-current") === "step" ||
+        node.getAttribute("aria-selected") === "true"
+      );
+    };
+    const deadline = Date.now() + (fast ? 30 : 3000);
+    while (Date.now() < deadline) {
+      if (!modalBody.isConnected) return;
+      const btn = findModalButton(modalBody, "设置竖封面");
+      if (!btn || isBtnDisabled(btn)) break;
+      if (isActiveStep(findModalStep(modalBody, "设置竖封面"))) break;
+      const current = findCoverFileInput(modalBody, step1Input);
+      if (current && current !== step1Input) break;
+      await sleep(fast ? 10 : 100);
+    }
+    await sleep(fast ? 10 : 400);
+  };
+
+  /** Finds the visible cover card (横封面 / 竖封面) on the upload page. */
+  const findCard = (kind: "horiz" | "vert"): HTMLElement | null => {
+    const cards = queryCoverCards();
+    return kind === "horiz"
+      ? (cards.find((c) => normalizeText(c.textContent).includes("横封面")) ?? cards[0] ?? null)
+      : (cards.find((c) => normalizeText(c.textContent).includes("竖封面")) ?? cards[1] ?? null);
+  };
+
+  /**
+   * Checks what the 竖封面3:4 card actually shows after the modal closed:
+   * - "bad": shows the same image as the horizontal card, or a landscape image
+   * - "ok": shows a portrait image
+   * - "unknown": no preview image / could not decode it (never triggers a retry)
+   */
+  const verifyVerticalCard = async (): Promise<"ok" | "bad" | "unknown"> => {
+    const vCard = findCard("vert");
+    const hCard = findCard("horiz");
+    const vSrc = readPreviewImageSrc(vCard);
+    if (!vSrc) return "unknown";
+    const hSrc = hCard && hCard !== vCard ? readPreviewImageSrc(hCard) : "";
+    if (hSrc && hSrc === vSrc) return "bad";
+    const orientation = await probeImageOrientation(vSrc, doc, fast ? 20 : 4000);
+    if (orientation === "landscape") return "bad";
+    if (orientation === "portrait") return "ok";
+    return "unknown";
   };
 
   const clickFinishAndWaitClose = async (modalBody: HTMLElement): Promise<boolean> => {
@@ -277,8 +353,8 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
     if (nextStepBtn) {
       // Mode A: 2-step wizard in the same modal
       nextStepBtn.click();
-      await sleep(fast ? 30 : 500);
-      const okV = await waitAndInject(modalBody, portraitAsset);
+      await waitForVerticalStep(modalBody, okH);
+      const okV = await waitAndInject(modalBody, portraitAsset, okH);
       if (okV) uploadedLabels.push(`竖封面3:4(${portraitAsset.fileName})`);
       allClosed = await clickFinishAndWaitClose(modalBody);
     } else {
@@ -319,14 +395,154 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
 
   const missingVert = wantBoth && !uploadedLabels.some((l) => l.startsWith("竖封面"));
 
+  // Verify the 竖封面3:4 card really shows the portrait image (not the landscape cover squeezed
+  // into 3:4). If it doesn't, redo ONLY the vertical cover once through its own card.
+  let vertNote = "";
+  if (portraitAsset && allClosed && !missingVert) {
+    await sleep(fast ? 10 : 800);
+    let verdict = await verifyVerticalCard();
+    if (verdict === "bad") {
+      const vertModal = await openCoverModal("vert");
+      if (vertModal) {
+        let avoid: HTMLInputElement | null = null;
+        const stepBtn =
+          findModalButton(vertModal, "设置竖封面") ?? findModalStep(vertModal, "设置竖封面");
+        if (stepBtn) {
+          avoid = findCoverFileInput(vertModal);
+          stepBtn.click();
+          await waitForVerticalStep(vertModal, avoid);
+        }
+        const okV = await waitAndInject(vertModal, portraitAsset, avoid);
+        const closedV = okV ? await clickFinishAndWaitClose(vertModal) : false;
+        if (closedV) {
+          await sleep(fast ? 10 : 800);
+          verdict = await verifyVerticalCard();
+        }
+      }
+      vertNote =
+        verdict === "bad"
+          ? "；⚠️ 竖封面3:4 卡片仍显示横版图片，请手动点「竖封面」重新上传"
+          : "（竖封面首次未生效，已自动重传）";
+    }
+  }
+
+  const vertStillBad = vertNote.startsWith("；⚠️");
   return {
-    status: allClosed && !missingVert ? "success" : "warning",
+    status: allClosed && !missingVert && !vertStillBad ? "success" : "warning",
     message:
       allClosed && !missingVert
-        ? `已上传并确认抖音封面：${uploadedLabels.join(" + ")}`
+        ? `已上传并确认抖音封面：${uploadedLabels.join(" + ")}${vertNote}`
         : `已注入抖音封面（${uploadedLabels.join(" + ")}），${missingVert ? "竖封面未完成，请手动补充" : "弹窗尚未自动关闭，请点击「完成」确认"}`,
     selectorUsed: ".dy-creator-content-modal-body",
   };
+}
+
+function stripDouyinZeroWidth(text: string): string {
+  return text.replace(/[\u200B\u200C\u200D\uFEFF]/g, "").replace(/\u00A0/g, " ");
+}
+
+function getDouyinLastAceLine(editor: HTMLElement): HTMLElement {
+  const lines = editor.querySelectorAll<HTMLElement>(".ace-line");
+  return lines.length > 0 ? lines[lines.length - 1] : editor;
+}
+
+function getDouyinLastLineCleanText(editor: HTMLElement): string {
+  return stripDouyinZeroWidth(getDouyinLastAceLine(editor).textContent ?? "");
+}
+
+/**
+ * Finds the exact collapsed DOM caret point at the very END of the last `.ace-line`
+ * inside ByteDance's `editor-kit` (`data-slate-editor="true"`):
+ * - Skips `<span data-enter="true">\u200B</span>` sentinels so caret is NEVER placed after `\u200B`.
+ * - NEVER descends inside atomic `[data-mention="#"]` pills or `contenteditable="false"` nodes.
+ * - On an empty `.ace-line` (or right after a mention pill), anchors at offset 0 of the trailing
+ *   enter sentinel's text node so Slate resolves a valid leaf point at the line's end.
+ */
+function findDouyinEndAnchor(editor: HTMLElement): { container: Node; offset: number } {
+  const lastLine = getDouyinLastAceLine(editor);
+  let enterSpanFallback: HTMLElement | null = null;
+
+  const findLastEditableIn = (
+    container: HTMLElement,
+  ): { container: Node; offset: number } | null => {
+    const children = container.childNodes;
+    const hasElementChild = container.children.length > 0;
+
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i];
+      if (child.nodeType === Node.COMMENT_NODE) continue;
+      if (child.nodeType === Node.TEXT_NODE) {
+        const raw = child.textContent ?? "";
+        if (raw.length === 0) continue;
+        // Skip pretty-printed newline indentation between elements, never real inline spaces
+        if (hasElementChild && /[\r\n]/.test(raw) && /^[\r\n\t ]+$/.test(raw)) continue;
+        if (/^[\u200B\u200C\u200D\uFEFF]+$/.test(raw)) {
+          return { container: child, offset: 0 };
+        }
+        return { container: child, offset: raw.length };
+      }
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const el = child as HTMLElement;
+        if (el.getAttribute("data-enter") === "true") {
+          if (!enterSpanFallback) enterSpanFallback = el;
+          continue;
+        }
+        if (el.hasAttribute("data-mention") || el.getAttribute("contenteditable") === "false") {
+          if (
+            enterSpanFallback &&
+            enterSpanFallback.firstChild &&
+            enterSpanFallback.firstChild.nodeType === Node.TEXT_NODE
+          ) {
+            return { container: enterSpanFallback.firstChild, offset: 0 };
+          }
+          return { container, offset: i + 1 };
+        }
+        if (el.tagName === "BR") {
+          continue;
+        }
+        const nested = findLastEditableIn(el);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+
+  const found = findLastEditableIn(lastLine);
+  if (found) return found;
+
+  const fallbackEl = enterSpanFallback as HTMLElement | null;
+  if (fallbackEl && fallbackEl.firstChild && fallbackEl.firstChild.nodeType === Node.TEXT_NODE) {
+    return { container: fallbackEl.firstChild, offset: 0 };
+  }
+
+  return { container: lastLine, offset: lastLine.childNodes.length };
+}
+
+function isDouyinCaretAtEnd(editor: HTMLElement): boolean {
+  const doc = editor.ownerDocument ?? document;
+  const win = doc.defaultView ?? window;
+  const sel = win.getSelection?.();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return false;
+
+  const anchor = sel.anchorNode;
+  if (!anchor || !editor.contains(anchor)) return false;
+
+  const anchorEl =
+    anchor.nodeType === Node.ELEMENT_NODE ? (anchor as Element) : anchor.parentElement;
+  if (anchorEl?.closest("[data-mention]")) return false;
+
+  const lastLine = getDouyinLastAceLine(editor);
+  if (!lastLine.contains(anchor)) return false;
+
+  try {
+    const afterRange = doc.createRange();
+    afterRange.setStart(anchor, sel.anchorOffset);
+    afterRange.setEnd(lastLine, lastLine.childNodes.length);
+    const trailing = afterRange.toString().replace(/[\u200B\u200C\u200D\uFEFF]/g, "");
+    return trailing.length === 0;
+  } catch {
+    return false;
+  }
 }
 
 function moveDouyinCaretToEnd(editor: HTMLElement): void {
@@ -334,28 +550,12 @@ function moveDouyinCaretToEnd(editor: HTMLElement): void {
   const win = doc.defaultView ?? window;
   editor.focus();
 
-  const lines = editor.querySelectorAll<HTMLElement>(".ace-line");
-  const lastLine = lines.length > 0 ? lines[lines.length - 1] : editor;
-  const textSpans = Array.from(
-    lastLine.querySelectorAll<HTMLElement>('span[data-string="true"]:not([data-enter="true"])'),
-  );
-  const lastSpan = textSpans[textSpans.length - 1];
-
   try {
     const sel = win.getSelection?.();
     if (!sel) return;
+    const { container, offset } = findDouyinEndAnchor(editor);
     const range = doc.createRange();
-    if (lastSpan && lastSpan.firstChild && lastSpan.firstChild.nodeType === Node.TEXT_NODE) {
-      range.setStart(lastSpan.firstChild, (lastSpan.firstChild.textContent ?? "").length);
-    } else {
-      const enterSpan = lastLine.querySelector<HTMLElement>('span[data-enter="true"]');
-      if (enterSpan && enterSpan.firstChild) {
-        range.setStart(enterSpan.firstChild, 0);
-      } else {
-        range.selectNodeContents(lastLine);
-        range.collapse(false);
-      }
-    }
+    range.setStart(container, offset);
     range.collapse(true);
     sel.removeAllRanges();
     sel.addRange(range);
@@ -363,6 +563,43 @@ function moveDouyinCaretToEnd(editor: HTMLElement): void {
   } catch {
     // ignore selection failures in restricted contexts
   }
+}
+
+async function ensureDouyinCaretAtEnd(
+  editor: HTMLElement,
+  fast: boolean,
+  forceSync = false,
+): Promise<boolean> {
+  const doc = editor.ownerDocument ?? document;
+  if (!forceSync && doc.activeElement === editor && isDouyinCaretAtEnd(editor)) {
+    return true;
+  }
+  moveDouyinCaretToEnd(editor);
+  await sleep(fast ? 10 : 85);
+  if (isDouyinCaretAtEnd(editor)) {
+    return true;
+  }
+  moveDouyinCaretToEnd(editor);
+  await sleep(fast ? 10 : 60);
+  return isDouyinCaretAtEnd(editor);
+}
+
+function dispatchDouyinKey(
+  editor: HTMLElement,
+  key: string,
+  code: string,
+  keyCode: number,
+): void {
+  const init: KeyboardEventInit = {
+    key,
+    code,
+    keyCode,
+    which: keyCode,
+    bubbles: true,
+    cancelable: true,
+  };
+  editor.dispatchEvent(new KeyboardEvent("keydown", init));
+  editor.dispatchEvent(new KeyboardEvent("keyup", init));
 }
 
 function pasteTextToDouyinEditor(editor: HTMLElement, text: string): boolean {
@@ -389,6 +626,170 @@ function readDouyinMentionPills(editor: HTMLElement): string[] {
   return Array.from(editor.querySelectorAll<HTMLElement>('[data-mention="#"]'))
     .map((el) => normalizeText(el.textContent).replace(/^#+/, "").trim())
     .filter(Boolean);
+}
+
+/**
+ * Cleanly appends ONE new empty `.ace-line` at the very end of Douyin's `editor-kit`:
+ * - ByteDance `editor-kit` frequently ignores a lone synthetic `paste("\n")`, whereas `Enter`
+ *   reliably splits the last `.ace-line` once Slate's selection is synced to the line's end.
+ * - Verifies after each method that a clean empty `.ace-line` was created so we never emit
+ *   duplicate blank lines or splice mid-paragraph.
+ */
+async function appendDouyinNewlineAtEnd(
+  editor: HTMLElement,
+  doc: Document,
+  fast: boolean,
+): Promise<boolean> {
+  await ensureDouyinCaretAtEnd(editor, fast, true);
+
+  const linesBefore = editor.querySelectorAll(".ace-line").length;
+  const didCreateCleanNewLine = (): boolean => {
+    const lines = editor.querySelectorAll<HTMLElement>(".ace-line");
+    if (linesBefore > 0) {
+      return (
+        lines.length > linesBefore &&
+        stripDouyinZeroWidth(lines[lines.length - 1].textContent ?? "").trim().length === 0
+      );
+    }
+    return stripDouyinZeroWidth(editor.textContent ?? "").endsWith("\n");
+  };
+
+  if (linesBefore > 0 && getDouyinLastLineCleanText(editor).trim().length === 0) {
+    return true;
+  }
+
+  // 1. Primary: Enter keydown/keyup at verified end of last `.ace-line`
+  dispatchDouyinKey(editor, "Enter", "Enter", 13);
+  await sleep(fast ? 15 : 95);
+  if (didCreateCleanNewLine()) {
+    await ensureDouyinCaretAtEnd(editor, fast, true);
+    return true;
+  }
+
+  // 2. Fallback: execCommand("insertParagraph") if supported
+  if (typeof doc.execCommand === "function") {
+    try {
+      await ensureDouyinCaretAtEnd(editor, fast, true);
+      doc.execCommand("insertParagraph", false);
+      await sleep(fast ? 15 : 80);
+      if (didCreateCleanNewLine()) {
+        await ensureDouyinCaretAtEnd(editor, fast, true);
+        return true;
+      }
+    } catch {
+      // ignore in restricted contexts
+    }
+  }
+
+  // 3. Fallback: synthetic paste("\n") (also covers test mocks & editors that split on paste)
+  await ensureDouyinCaretAtEnd(editor, fast, true);
+  pasteTextToDouyinEditor(editor, "\n");
+  await sleep(fast ? 15 : 95);
+  const created = didCreateCleanNewLine();
+  await ensureDouyinCaretAtEnd(editor, fast, true);
+  return created;
+}
+
+/**
+ * Safely deletes ONLY uncommitted trailing tag text inserted during a failed attempt,
+ * verifying the ENTIRE editor returns to `expectedEditorClean` (never touching existing
+ * description text or previously committed pills, and refusing retry if uncommitted text
+ * remains stranded on a prior `.ace-line`!).
+ */
+async function cleanupUncommittedTagTail(
+  editor: HTMLElement,
+  doc: Document,
+  expectedPrefix: string,
+  expectedEditorClean: string,
+  expectedLineCount: number,
+  fast: boolean,
+): Promise<boolean> {
+  const getEditorClean = () => stripDouyinZeroWidth(editor.textContent ?? "");
+
+  if (getEditorClean() === expectedEditorClean) return true;
+
+  // If a failed attempt split off an extra empty `.ace-line`, collapse it first
+  if (expectedLineCount > 0 && editor.querySelectorAll(".ace-line").length > expectedLineCount) {
+    if (
+      getDouyinLastLineCleanText(editor).trim().length === 0 &&
+      getDouyinLastAceLine(editor).querySelectorAll('[data-mention="#"]').length === 0
+    ) {
+      await ensureDouyinCaretAtEnd(editor, fast, false);
+      dispatchDouyinKey(editor, "Backspace", "Backspace", 8);
+      await sleep(fast ? 10 : 45);
+    }
+    if (editor.querySelectorAll(".ace-line").length !== expectedLineCount) {
+      return false;
+    }
+  }
+
+  const current = getDouyinLastLineCleanText(editor);
+  if (current === expectedPrefix) {
+    return getEditorClean() === expectedEditorClean;
+  }
+  if (!current.startsWith(expectedPrefix)) {
+    return false;
+  }
+
+  const tail = current.slice(expectedPrefix.length);
+  const charsToDelete = Array.from(tail).length;
+  if (charsToDelete === 0) {
+    return getEditorClean() === expectedEditorClean;
+  }
+  if (charsToDelete > 60) return false;
+
+  await ensureDouyinCaretAtEnd(editor, fast, true);
+
+  // Fast path: select exact uncommitted tail in the final text node and delete once
+  const anchor = findDouyinEndAnchor(editor);
+  if (
+    anchor.container.nodeType === Node.TEXT_NODE &&
+    anchor.offset >= tail.length &&
+    (anchor.container.textContent ?? "").slice(anchor.offset - tail.length, anchor.offset) ===
+      tail &&
+    typeof doc.execCommand === "function"
+  ) {
+    try {
+      const win = doc.defaultView ?? window;
+      const sel = win.getSelection?.();
+      if (sel) {
+        const range = doc.createRange();
+        range.setStart(anchor.container, anchor.offset - tail.length);
+        range.setEnd(anchor.container, anchor.offset);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        doc.dispatchEvent(new Event("selectionchange"));
+        await sleep(fast ? 10 : 45);
+        doc.execCommand("delete", false);
+        await sleep(fast ? 15 : 65);
+        if (
+          getDouyinLastLineCleanText(editor) === expectedPrefix &&
+          getEditorClean() === expectedEditorClean
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // fall through to Backspace fallback
+    }
+  }
+
+  // Fallback: single-character Backspace loop, stopping immediately if editor ignores Backspace
+  let prevLen = getDouyinLastLineCleanText(editor).length;
+  for (let i = 0; i < charsToDelete; i++) {
+    const now = getDouyinLastLineCleanText(editor);
+    if (now === expectedPrefix || !now.startsWith(expectedPrefix)) break;
+    dispatchDouyinKey(editor, "Backspace", "Backspace", 8);
+    await sleep(fast ? 5 : 20);
+    const afterLen = getDouyinLastLineCleanText(editor).length;
+    if (afterLen >= prevLen) break;
+    prevLen = afterLen;
+  }
+
+  return (
+    getDouyinLastLineCleanText(editor) === expectedPrefix &&
+    getEditorClean() === expectedEditorClean
+  );
 }
 
 /**
@@ -442,10 +843,13 @@ async function clearDouyinSlateEditor(
 /**
  * Dedicated handler for Douyin's `editor-kit` (`data-slate-editor="true"`) `#话题` pills:
  * - Strictly takes ONLY the first 5 unique tags (`DOUYIN_MAX_TAGS = 5`).
- * - Uses `#添加话题` toolbar button + synthetic `paste` (avoids Slate text corruption from `execCommand`).
- * - Waits up to 2.4s for `.mention-suggest-mount-dom` RPC (Douyin typically takes ~900–1050ms!),
- *   ignoring default "热点" suggestions until the exact tag appears, then clicks & verifies
- *   `<div data-mention="#">` pill creation with automatic retry so all top 5 tags are guaranteed set!
+ * - Creates a verified newline/space separator strictly AFTER the description before Tag 1.
+ * - Guards against ByteDance `editor-kit` selection collapse after clicking `#添加话题`:
+ *   always verifies caret sits strictly AFTER the inserted `#` before pasting the tag text
+ *   (preventing plain `<tag>` from splicing at offset 0 of the last paragraph or before `#`).
+ * - Waits for `.mention-suggest-mount-dom` exact match (with early exit when popup is closed),
+ *   commits inline via real Space key fallback (avoiding unwanted newlines & double spaces),
+ *   and never blindly retries on top of dirty uncommitted text (zero duplicate `<tag> #<tag>`!).
  */
 async function fillDouyinSlateTags(opts: {
   doc: Document;
@@ -500,122 +904,375 @@ async function fillDouyinSlateTags(opts: {
     };
   }
 
-  // Ensure clean separator after existing description before adding tags
-  const rawEditorText = (editor.textContent ?? "").replace(/[\u200B\u00A0]/g, "").trim();
-  if (rawEditorText.length > 0) {
-    moveDouyinCaretToEnd(editor);
-    await sleep(fast ? 10 : 60);
+  // Ensure clean separator strictly AFTER existing description before adding tags
+  const rawEditorText = stripDouyinZeroWidth(editor.textContent ?? "");
+  if (rawEditorText.trim().length > 0) {
     if (tagPlacement === "append_newline") {
-      const lines = editor.querySelectorAll<HTMLElement>(".ace-line");
-      const lastLineText = (lines[lines.length - 1]?.textContent ?? "")
-        .replace(/[\u200B\u00A0]/g, "")
-        .trim();
-      if (lastLineText.length > 0) {
-        pasteTextToDouyinEditor(editor, "\n");
-        await sleep(fast ? 15 : 100);
+      if (getDouyinLastLineCleanText(editor).trim().length > 0) {
+        await appendDouyinNewlineAtEnd(editor, doc, fast);
+      } else {
+        await ensureDouyinCaretAtEnd(editor, fast, true);
       }
-    } else if (!rawEditorText.endsWith(" ")) {
-      pasteTextToDouyinEditor(editor, " ");
-      await sleep(fast ? 15 : 60);
+    } else {
+      await ensureDouyinCaretAtEnd(editor, fast, true);
+      const lastLineText = getDouyinLastLineCleanText(editor);
+      if (lastLineText.length > 0 && !/\s$/.test(lastLineText)) {
+        pasteTextToDouyinEditor(editor, " ");
+        await sleep(fast ? 15 : 65);
+      }
     }
   }
 
-  const findExactSuggestItem = (tag: string): HTMLElement | null => {
-    const mount = queryDeep<HTMLElement>(".mention-suggest-mount-dom", doc);
-    if (!mount || !isElementVisible(mount)) return null;
-    const items = Array.from(mount.querySelectorAll<HTMLElement>('[class*="tag-hash-"]')).filter(
-      (el) => Boolean(el.querySelector('[class*="tag-hash-view-name-"]')) && isElementVisible(el),
+  const getVisibleSuggestMounts = (): HTMLElement[] =>
+    queryAllDeep<HTMLElement>(".mention-suggest-mount-dom", doc).filter((el) =>
+      isElementVisible(el),
     );
+
+  const hasVisibleSuggestPopup = (): boolean => {
+    for (const mount of getVisibleSuggestMounts()) {
+      const items = mount.querySelectorAll<HTMLElement>(
+        '[class*="tag-hash-"], [class*="mention-item"], [role="option"], li',
+      );
+      if (Array.from(items).some((el) => isElementVisible(el))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Text fingerprint of every visible suggest item. Used to tell Douyin's stale list (the generic
+   * 热点 list shown right after `#`, or the previous tag's results) apart from the list returned by
+   * the hashtag search RPC for the tag that was just typed.
+   */
+  const readSuggestSignature = (): string =>
+    getVisibleSuggestMounts()
+      .map((mount) =>
+        Array.from(
+          mount.querySelectorAll<HTMLElement>(
+            '[class*="tag-hash-"], [class*="mention-item"], [role="option"], li',
+          ),
+        )
+          .filter((el) => isElementVisible(el))
+          .map((el) => normalizeText(el.textContent))
+          .join("|"),
+      )
+      .filter(Boolean)
+      .join("||");
+
+  const isSuggestLoading = (): boolean =>
+    getVisibleSuggestMounts().some((mount) => {
+      if (/加载中|搜索中|loading/i.test(normalizeText(mount.textContent))) return true;
+      return Array.from(
+        mount.querySelectorAll<HTMLElement>('.semi-spin, [class*="loading"], [class*="spin-"]'),
+      ).some((el) => isElementVisible(el));
+    });
+
+  const waitForSuggestPopupClosed = async (timeoutMs: number): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && hasVisibleSuggestPopup()) {
+      await sleep(fast ? 10 : 50);
+    }
+  };
+
+  const findExactSuggestItem = (tag: string): HTMLElement | null => {
     const targetLower = tag.toLowerCase();
-    return (
-      items.find((it) => {
+    for (const mount of getVisibleSuggestMounts()) {
+      // Primary: Douyin's live `[class*="tag-hash-"]` + `[class*="tag-hash-view-name-"]`
+      const hashItems = Array.from(mount.querySelectorAll<HTMLElement>('[class*="tag-hash-"]')).filter(
+        (el) => Boolean(el.querySelector('[class*="tag-hash-view-name-"]')) && isElementVisible(el),
+      );
+      const exactHash = hashItems.find((it) => {
         const name = normalizeText(
           it.querySelector('[class*="tag-hash-view-name-"]')?.textContent,
         ).replace(/^#+/, "");
         return name.toLowerCase() === targetLower;
-      }) ?? null
-    );
+      });
+      if (exactHash) return exactHash;
+
+      // Fallback: resilient match if Douyin updates CSS module hashes inside `.mention-suggest-mount-dom`
+      const genericItems = Array.from(
+        mount.querySelectorAll<HTMLElement>(
+          '[class*="tag-hash-"], [class*="mention-item"], [role="option"], li',
+        ),
+      ).filter((el) => isElementVisible(el));
+      const exactGeneric = genericItems.find((it) => {
+        const label = normalizeText(it.textContent)
+          .replace(/^#+\s*/, "")
+          .replace(/\s*(新话题|热|[\d.]+\s*[万亿]?次?播放).*$/i, "")
+          .trim();
+        return label.toLowerCase() === targetLower;
+      });
+      if (exactGeneric) return exactGeneric;
+    }
+    return null;
   };
 
-  const insertSingleTag = async (tag: string): Promise<boolean> => {
-    const pillsBefore = readDouyinMentionPills(editor).length;
-
-    moveDouyinCaretToEnd(editor);
-    await sleep(fast ? 10 : 60);
-
-    if (toolbarBtn) {
-      toolbarBtn.click();
-      await sleep(fast ? 20 : 140);
-      pasteTextToDouyinEditor(editor, tag);
-    } else {
-      pasteTextToDouyinEditor(editor, `#${tag}`);
-    }
-
-    // Wait up to 2400ms for Douyin's hashtag search RPC (~900–1050ms live) to return exact match
-    const deadline = Date.now() + (fast ? 120 : 2400);
-    let exactItem: HTMLElement | null = null;
+  const waitForPillIncrease = async (pillsBefore: number, timeoutMs: number): Promise<boolean> => {
+    if (readDouyinMentionPills(editor).length > pillsBefore) return true;
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      exactItem = findExactSuggestItem(tag);
-      if (exactItem) break;
-      await sleep(fast ? 15 : 60);
+      await sleep(fast ? 10 : 40);
+      if (readDouyinMentionPills(editor).length > pillsBefore) return true;
     }
+    return readDouyinMentionPills(editor).length > pillsBefore;
+  };
 
-    if (exactItem) {
-      exactItem.click();
-      await sleep(fast ? 25 : 200);
-    } else {
-      // Custom / offline hashtag fallback: Space commits hashtag in editor-kit
-      pasteTextToDouyinEditor(editor, " ");
-      await sleep(fast ? 25 : 200);
-    }
-
-    // Verify real `<div data-mention="#">` pill appeared
-    if (readDouyinMentionPills(editor).length > pillsBefore) {
-      return true;
-    }
-
-    // Self-healing confirmation pass: check if dropdown is still open with exact match, else press Enter + Space
-    const lateExact = findExactSuggestItem(tag);
-    if (lateExact) {
-      lateExact.click();
-      await sleep(fast ? 25 : 220);
-      if (readDouyinMentionPills(editor).length > pillsBefore) {
-        return true;
-      }
-    }
-
+  const commitHashtagWithSpace = async (pillsBefore: number): Promise<boolean> => {
+    await ensureDouyinCaretAtEnd(editor, fast, false);
+    const lenBefore = getDouyinLastLineCleanText(editor).length;
     editor.dispatchEvent(
       new KeyboardEvent("keydown", {
-        key: "Enter",
-        code: "Enter",
-        keyCode: 13,
-        which: 13,
+        key: " ",
+        code: "Space",
+        keyCode: 32,
+        which: 32,
         bubbles: true,
         cancelable: true,
       }),
     );
-    await sleep(fast ? 15 : 120);
+    await sleep(fast ? 10 : 35);
     if (readDouyinMentionPills(editor).length > pillsBefore) {
+      editor.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: " ",
+          code: "Space",
+          keyCode: 32,
+          which: 32,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       return true;
     }
 
-    pasteTextToDouyinEditor(editor, " ");
-    await sleep(fast ? 20 : 160);
-    return readDouyinMentionPills(editor).length > pillsBefore;
+    const lineNow = getDouyinLastLineCleanText(editor);
+    if (lineNow.length <= lenBefore && !lineNow.endsWith(" ")) {
+      pasteTextToDouyinEditor(editor, " ");
+    }
+    editor.dispatchEvent(
+      new KeyboardEvent("keyup", {
+        key: " ",
+        code: "Space",
+        keyCode: 32,
+        which: 32,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    return waitForPillIncrease(pillsBefore, fast ? 40 : 280);
+  };
+
+  const insertSingleTag = async (
+    tag: string,
+  ): Promise<{ ok: boolean; lineBefore: string; editorCleanBefore: string; lineCountBefore: number }> => {
+    const pillsBeforeList = readDouyinMentionPills(editor);
+    const initialLineBefore = getDouyinLastLineCleanText(editor);
+    const initialEditorClean = stripDouyinZeroWidth(editor.textContent ?? "");
+    const initialLineCount = editor.querySelectorAll(".ace-line").length;
+    if (pillsBeforeList.some((p) => p.toLowerCase() === tag.toLowerCase())) {
+      return {
+        ok: true,
+        lineBefore: initialLineBefore,
+        editorCleanBefore: initialEditorClean,
+        lineCountBefore: initialLineCount,
+      };
+    }
+    const pillsBefore = pillsBeforeList.length;
+
+    await ensureDouyinCaretAtEnd(editor, fast, true);
+    const lineBefore = getDouyinLastLineCleanText(editor);
+    const editorCleanBefore = stripDouyinZeroWidth(editor.textContent ?? "");
+    const lineCountBefore = editor.querySelectorAll(".ace-line").length;
+    const makeRes = (ok: boolean) => ({
+      ok,
+      lineBefore,
+      editorCleanBefore,
+      lineCountBefore,
+    });
+    let pastedWithHash = false;
+
+    if (toolbarBtn) {
+      const alreadyHasTrailingHash = lineBefore.trimEnd().endsWith("#");
+      if (!alreadyHasTrailingHash) {
+        toolbarBtn.click();
+        const btnDeadline = Date.now() + (fast ? 35 : 600);
+        while (Date.now() < btnDeadline) {
+          const curLine = getDouyinLastLineCleanText(editor);
+          if (
+            (curLine.endsWith("#") && curLine.length > lineBefore.length) ||
+            hasVisibleSuggestPopup()
+          ) {
+            break;
+          }
+          await sleep(fast ? 10 : 30);
+        }
+      }
+
+      const lineAfterBtn = getDouyinLastLineCleanText(editor);
+      const hasTrailingHash =
+        lineAfterBtn.endsWith("#") &&
+        (alreadyHasTrailingHash || lineAfterBtn.length > lineBefore.length);
+      const popupOpened = hasVisibleSuggestPopup();
+
+      if (hasTrailingHash) {
+        // CRITICAL: `#添加话题` can re-render `.ace-line` and collapse DOM/Slate selection to
+        // offset 0 (before existing text or before `#`). Always rescue caret STRICTLY AFTER `#`!
+        if (!isDouyinCaretAtEnd(editor) || doc.activeElement !== editor) {
+          await ensureDouyinCaretAtEnd(editor, fast, true);
+        } else {
+          doc.dispatchEvent(new Event("selectionchange"));
+          await sleep(fast ? 5 : 45);
+        }
+        pasteTextToDouyinEditor(editor, tag);
+        pastedWithHash = true;
+      } else if (popupOpened) {
+        // Popup opened without exposing `#` in textContent (e.g. virtual trigger or test mock)
+        if (!isDouyinCaretAtEnd(editor) || doc.activeElement !== editor) {
+          await ensureDouyinCaretAtEnd(editor, fast, true);
+        }
+        pasteTextToDouyinEditor(editor, tag);
+        pastedWithHash = true;
+      } else {
+        // `#添加话题` had no observable effect: NEVER paste bare `tag` without `#`!
+        await ensureDouyinCaretAtEnd(editor, fast, true);
+        pasteTextToDouyinEditor(editor, `#${tag}`);
+        pastedWithHash = true;
+      }
+    } else {
+      pasteTextToDouyinEditor(editor, `#${tag}`);
+      pastedWithHash = true;
+    }
+
+    await sleep(fast ? 10 : 40);
+    if (readDouyinMentionPills(editor).length > pillsBefore) {
+      return makeRes(true);
+    }
+
+    // Detect if a broken Slate handler still pasted `tag` BEFORE `#` instead of AFTER `#`:
+    // abort suggest polling immediately rather than burning 2.2s on an empty `#` query!
+    const lineAfterPaste = getDouyinLastLineCleanText(editor);
+    const misplacedBeforeHash =
+      lineAfterPaste.endsWith("#") &&
+      lineAfterPaste.includes(tag) &&
+      !lineAfterPaste.endsWith(`#${tag}`);
+
+    if (!misplacedBeforeHash && pastedWithHash) {
+      // Wait for Douyin's hashtag search RPC (~1s live, several seconds on slow networks) to
+      // actually replace the stale list before falling back to Space / Enter. Pressing Enter
+      // while the generic 热点 list (or a loading list) is showing commits the wrong topic or
+      // plain text, which is how tags ended up "not loaded".
+      const pollStart = Date.now();
+      const hardDeadline = pollStart + (fast ? 150 : 6000);
+      const noPopupGraceMs = fast ? 50 : 2000;
+      const stableMs = fast ? 20 : 450;
+      const staleGraceMs = fast ? 80 : 3500;
+      const tagLower = tag.toLowerCase();
+      const sigAtPaste = readSuggestSignature();
+      let lastSig = sigAtPaste;
+      let lastChangeAt = pollStart;
+      let exactItem: HTMLElement | null = null;
+
+      while (Date.now() < hardDeadline) {
+        if (readDouyinMentionPills(editor).length > pillsBefore) {
+          return makeRes(true);
+        }
+        exactItem = findExactSuggestItem(tag);
+        if (exactItem) break;
+
+        const now = Date.now();
+        const elapsed = now - pollStart;
+        const sig = readSuggestSignature();
+        if (sig !== lastSig) {
+          lastSig = sig;
+          lastChangeAt = now;
+        }
+        if (!sig) {
+          // No popup at all: give the RPC time to open one before treating the tag as custom
+          if (elapsed >= noPopupGraceMs) break;
+        } else if (!isSuggestLoading() && now - lastChangeAt >= stableMs) {
+          const refreshedForTag = sig !== sigAtPaste && sig.toLowerCase().includes(tagLower);
+          // Settled: results for this tag are in (no exact match), or the list has been
+          // stable for a long time without ever mentioning the tag.
+          if (refreshedForTag || elapsed >= staleGraceMs) break;
+        }
+        await sleep(fast ? 15 : 60);
+      }
+
+      if (exactItem) {
+        exactItem.click();
+        if (await waitForPillIncrease(pillsBefore, fast ? 50 : 800)) {
+          return makeRes(true);
+        }
+      }
+
+      // Fallback 1: Real Space keystroke commits `#tag` inline (without inserting a newline!)
+      if (await commitHashtagWithSpace(pillsBefore)) {
+        return makeRes(true);
+      }
+
+      // Fallback 2: Late exact dropdown click if RPC resolved right after Space
+      const lateExact = findExactSuggestItem(tag);
+      if (lateExact) {
+        lateExact.click();
+        if (await waitForPillIncrease(pillsBefore, fast ? 50 : 350)) {
+          return makeRes(true);
+        }
+      }
+
+      // Fallback 3: Enter key ONLY when `#tag` is actually uncommitted or popup is still open.
+      // If Enter also splits a stray empty `.ace-line`, immediately collapse that extra newline
+      // so subsequent tags remain cleanly inline on the tag line.
+      const lineNow = getDouyinLastLineCleanText(editor);
+      if (hasVisibleSuggestPopup() || lineNow.includes(`#${tag}`)) {
+        const linesBeforeEnter = editor.querySelectorAll(".ace-line").length;
+        dispatchDouyinKey(editor, "Enter", "Enter", 13);
+        const committedByEnter = await waitForPillIncrease(pillsBefore, fast ? 40 : 250);
+        const linesAfterEnter = editor.querySelectorAll(".ace-line").length;
+        if (
+          linesBeforeEnter > 0 &&
+          linesAfterEnter > linesBeforeEnter &&
+          getDouyinLastLineCleanText(editor).trim().length === 0 &&
+          getDouyinLastAceLine(editor).querySelectorAll('[data-mention="#"]').length === 0
+        ) {
+          dispatchDouyinKey(editor, "Backspace", "Backspace", 8);
+          await sleep(fast ? 10 : 45);
+        }
+        if (committedByEnter) {
+          return makeRes(true);
+        }
+      }
+    }
+
+    return makeRes(readDouyinMentionPills(editor).length > pillsBefore);
   };
 
   for (const tag of tagsToInsert) {
-    let ok = await insertSingleTag(tag);
-    if (!ok) {
-      // One full retry in case network RPC lagged on first try (only if pill doesn't exist yet)
+    const first = await insertSingleTag(tag);
+    if (!first.ok) {
+      // Retry ONCE only if pill still doesn't exist AND any uncommitted tail from attempt 1 was
+      // cleanly removed (strictly prevents duplicate plain-text `<tag>  #<tag>`!).
       const nowLower = new Set(readDouyinMentionPills(editor).map((p) => p.toLowerCase()));
       if (!nowLower.has(tag.toLowerCase()) && nowLower.size < DOUYIN_MAX_TAGS) {
-        await sleep(fast ? 20 : 250);
-        ok = await insertSingleTag(tag);
+        const cleaned = await cleanupUncommittedTagTail(
+          editor,
+          doc,
+          first.lineBefore,
+          first.editorCleanBefore,
+          first.lineCountBefore,
+          fast,
+        );
+        if (cleaned) {
+          await waitForSuggestPopupClosed(fast ? 30 : 800);
+          await sleep(fast ? 15 : 300);
+          await insertSingleTag(tag);
+        }
       }
     }
-    void ok;
-    await humanDelay(40, 90);
+    // Let the previous tag's suggest popup close before `#添加话题` opens the next one, so the
+    // next tag never reads (or Enter-selects from) the previous tag's leftover list.
+    await waitForSuggestPopupClosed(fast ? 30 : 800);
+    await humanDelay(150, 280);
   }
 
   const finalPills = readDouyinMentionPills(editor);
@@ -1224,13 +1881,17 @@ export const douyinAdapter: PlatformAdapter = {
 
       sharedEditorEl = match.element;
       sharedEditorSelector = match.selector;
-      if (
+      const isSlateEditor =
         match.element.hasAttribute("data-slate-editor") ||
-        match.element.className.includes("editor-kit-container")
-      ) {
+        match.element.className.includes("editor-kit-container");
+      if (isSlateEditor) {
         await clearDouyinSlateEditor(match.element, doc, isDomEngineFastMode());
       }
       setRichTextValue(match.element, resolved.description);
+      if (isSlateEditor) {
+        await sleep(isDomEngineFastMode() ? 10 : 100);
+        moveDouyinCaretToEnd(match.element);
+      }
       return {
         status: "success",
         message: `已填入作品描述（${resolved.description.length} 字）`,

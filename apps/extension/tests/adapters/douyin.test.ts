@@ -692,4 +692,764 @@ describe("douyinAdapter", () => {
     expect(vertUploaded).toBe("lesson2-3x4.png");
     expect(document.querySelector(".dy-creator-content-modal-body")).toBeNull();
   });
+
+  it("prevents plain-text duplicate tags, offset-0 splice before last paragraph, and retry storms when Douyin #添加话题 collapses selection and ignores paste('\\n') (append_newline & append_inline)", async () => {
+    const origClipboardEvent = globalThis.ClipboardEvent;
+    const origDataTransfer = globalThis.DataTransfer;
+    class MockDataTransfer {
+      private store = new Map<string, string>();
+      setData(type: string, val: string) {
+        this.store.set(type, val);
+      }
+      getData(type: string) {
+        return this.store.get(type) ?? "";
+      }
+    }
+    class MockClipboardEvent extends Event {
+      clipboardData: MockDataTransfer | null;
+      constructor(
+        type: string,
+        init?: { bubbles?: boolean; cancelable?: boolean; clipboardData?: MockDataTransfer },
+      ) {
+        super(type, init);
+        this.clipboardData = init?.clipboardData ?? null;
+      }
+    }
+    (globalThis as unknown as Record<string, unknown>).DataTransfer = MockDataTransfer;
+    (globalThis as unknown as Record<string, unknown>).ClipboardEvent = MockClipboardEvent;
+
+    /**
+     * Stateful ByteDance `editor-kit` (Slate) simulator reproducing all real live quirks of
+     * `job-0f90aaddce1c`:
+     * 1. Multi-paragraph `.ace-line` with `<span data-string="true">` + `<span data-enter="true">\u200B</span>`.
+     * 2. Lone `paste("\n")` is ignored; `keydown("Enter")` splits `.ace-line` at current DOM selection.
+     * 3. Clicking `#添加话题` appends `#` to the last `.ace-line` AND collapses `window.getSelection()`
+     *    back to offset 0 of that `.ace-line` (reproducing the Chrome Live-Range / background-tab bug!).
+     * 4. `paste(text)` inserts strictly at the CURRENT `window.getSelection()` point (not blindly at end!).
+     * 5. A stale hidden `.mention-suggest-mount-dom` exists in DOM before the live visible popup.
+     */
+    const mountRealisticDouyinEditorKit = (opts: {
+      rpcMode:
+        | "exact_suggest"
+        | "space_commit"
+        | "enter_commit_with_newline"
+        | "fail_first_then_cleanup"
+        | "stuck_uncleanable";
+    }) => {
+      document.body.innerHTML = `
+        <div class="mention-suggest-mount-dom" style="display:none"></div>
+        <div class="zone-container editor-kit-container" data-slate-editor="true" contenteditable="true"></div>
+        <div class="toolbar-comp-button-container-FoZUGL">
+          <div class="toolbar-button-spPS4r">#添加话题</div>
+        </div>
+        <button type="button" id="dy-pub">发布</button>
+      `;
+
+      const editor = document.querySelector<HTMLElement>(".zone-container")!;
+      const tagBtn = document.querySelector<HTMLElement>(".toolbar-button-spPS4r")!;
+      let pasteCount = 0;
+      let btnClickCount = 0;
+      const failFirstSeen = new Set<string>();
+
+      const makeAceLine = (text = ""): HTMLElement => {
+        const line = document.createElement("div");
+        line.className = "ace-line";
+        const inner = document.createElement("div");
+        if (text) {
+          const span = document.createElement("span");
+          span.setAttribute("data-string", "true");
+          span.textContent = text;
+          inner.appendChild(span);
+        }
+        const enter = document.createElement("span");
+        enter.setAttribute("data-string", "true");
+        enter.setAttribute("data-enter", "true");
+        enter.textContent = "\u200B";
+        inner.appendChild(enter);
+        line.appendChild(inner);
+        return line;
+      };
+
+      const collapseSelToStartOfLine = (line: HTMLElement) => {
+        const inner = line.firstElementChild as HTMLElement;
+        const firstText = inner.querySelector<HTMLElement>('span[data-string="true"]')?.firstChild;
+        const sel = window.getSelection();
+        if (!sel) return;
+        const range = document.createRange();
+        if (firstText) {
+          range.setStart(firstText, 0);
+        } else {
+          range.setStart(inner, 0);
+        }
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      };
+
+      const clearActiveSuggest = () => {
+        document.querySelectorAll<HTMLElement>(".mention-suggest-mount-dom").forEach((m) => {
+          if (m.style.display !== "none") m.remove();
+        });
+      };
+
+      const commitHashInLastLine = (pickedTag: string, addTrailingSpace = true) => {
+        const lastLine = editor.querySelector<HTMLElement>(".ace-line:last-child");
+        if (!lastLine) return;
+        const inner = lastLine.firstElementChild as HTMLElement;
+        const enter = inner.querySelector<HTMLElement>('span[data-enter="true"]')!;
+        // Remove the trailing `#<pickedTag>` text from the last text span(s)
+        const nonEnterSpans = Array.from(
+          inner.querySelectorAll<HTMLElement>(':scope > span[data-string="true"]:not([data-enter="true"])'),
+        );
+        const lastSpan = nonEnterSpans[nonEnterSpans.length - 1];
+        if (lastSpan) {
+          const cleaned = (lastSpan.textContent ?? "").replace(
+            new RegExp(`#${pickedTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`),
+            "",
+          );
+          if (cleaned.length === 0) {
+            lastSpan.remove();
+          } else {
+            lastSpan.textContent = cleaned;
+          }
+        }
+        const pill = document.createElement("div");
+        pill.setAttribute("data-mention", "#");
+        pill.innerHTML = `<span data-string="true">#${pickedTag}</span>`;
+        inner.insertBefore(pill, enter);
+        if (addTrailingSpace) {
+          const sp = document.createElement("span");
+          sp.setAttribute("data-string", "true");
+          sp.textContent = " ";
+          inner.insertBefore(sp, enter);
+        }
+        clearActiveSuggest();
+      };
+
+      const mountActiveSuggest = (items: string[]) => {
+        clearActiveSuggest();
+        const mount = document.createElement("div");
+        mount.className = "mention-suggest-mount-dom";
+        mount.innerHTML = items
+          .map(
+            (name) => `
+            <div class="tag-dVUDkJ tag-hash-o0tpyE">
+              <div><span class="tag-hash-view-tag-DojbdU">#</span><span class="tag-hash-view-name-DwMEe8">${name}</span></div>
+            </div>`,
+          )
+          .join("");
+        document.body.appendChild(mount);
+        mount.querySelectorAll<HTMLElement>(".tag-hash-o0tpyE").forEach((item) => {
+          item.addEventListener("click", () => {
+            const picked = item.querySelector(".tag-hash-view-name-DwMEe8")!.textContent!.trim();
+            commitHashInLastLine(picked, true);
+          });
+        });
+      };
+
+      tagBtn.addEventListener("click", () => {
+        btnClickCount++;
+        const lastLine = editor.querySelector<HTMLElement>(".ace-line:last-child");
+        if (!lastLine) return;
+        const inner = lastLine.firstElementChild as HTMLElement;
+        const enter = inner.querySelector<HTMLElement>('span[data-enter="true"]')!;
+        const existingText = (lastLine.textContent ?? "").replace(/\u200B/g, "");
+        const hashSpan = document.createElement("span");
+        hashSpan.setAttribute("data-string", "true");
+        hashSpan.textContent =
+          existingText.length > 0 && !/\s$/.test(existingText) ? " #" : "#";
+        inner.insertBefore(hashSpan, enter);
+        // CRITICAL LIVE QUIRK: re-rendering `.ace-line` collapses DOM selection to OFFSET 0!
+        collapseSelToStartOfLine(lastLine);
+        if (opts.rpcMode !== "space_commit") {
+          mountActiveSuggest(["热点", "热点新闻事件"]);
+        }
+      });
+
+      editor.addEventListener("keydown", (ev) => {
+        const lastLine = editor.querySelector<HTMLElement>(".ace-line:last-child");
+        if (!lastLine) return;
+        const inner = lastLine.firstElementChild as HTMLElement;
+        const lineText = (lastLine.textContent ?? "").replace(/\u200B/g, "");
+
+        if (ev.key === " " && opts.rpcMode === "space_commit") {
+          const m = lineText.match(/#([^\s#]+)$/);
+          if (m) {
+            ev.preventDefault();
+            commitHashInLastLine(m[1], true);
+          }
+          return;
+        }
+
+        if (ev.key === "Enter") {
+          if (opts.rpcMode === "enter_commit_with_newline") {
+            const m = lineText.match(/#([^\s#]+)\s*$/);
+            if (m) {
+              commitHashInLastLine(m[1], true);
+              editor.appendChild(makeAceLine(""));
+              return;
+            }
+          }
+          // Split `.ace-line` at current selection!
+          const sel = window.getSelection();
+          if (sel && sel.rangeCount > 0 && lastLine.contains(sel.anchorNode)) {
+            const afterRange = document.createRange();
+            afterRange.setStart(sel.anchorNode!, sel.anchorOffset);
+            afterRange.setEnd(lastLine, lastLine.childNodes.length);
+            const trailing = afterRange.toString().replace(/\u200B/g, "");
+            if (trailing.length === 0) {
+              const newLine = makeAceLine("");
+              editor.appendChild(newLine);
+              collapseSelToStartOfLine(newLine);
+            } else {
+              // Splitting mid-line moves trailing text to new line (would corrupt description if caret was at 0!)
+              const newLine = makeAceLine(trailing);
+              const firstSpan = inner.querySelector<HTMLElement>(
+                'span[data-string="true"]:not([data-enter="true"])',
+              );
+              if (firstSpan) {
+                firstSpan.textContent = (firstSpan.textContent ?? "").slice(
+                  0,
+                  Math.max(0, (firstSpan.textContent ?? "").length - trailing.length),
+                );
+              }
+              editor.appendChild(newLine);
+            }
+          }
+          return;
+        }
+
+        if (ev.key === "Backspace") {
+          if (opts.rpcMode === "stuck_uncleanable") return;
+          const lines = editor.querySelectorAll<HTMLElement>(".ace-line");
+          if (
+            lines.length > 1 &&
+            lineText.trim().length === 0 &&
+            lastLine.querySelectorAll('[data-mention="#"]').length === 0
+          ) {
+            lastLine.remove();
+            return;
+          }
+          // Delete 1 char from the last non-enter span
+          const spans = Array.from(
+            inner.querySelectorAll<HTMLElement>(':scope > span[data-string="true"]:not([data-enter="true"])'),
+          );
+          const lastSpan = spans[spans.length - 1];
+          if (lastSpan && (lastSpan.textContent ?? "").length > 0) {
+            const chars = Array.from(lastSpan.textContent ?? "");
+            chars.pop();
+            if (chars.length === 0) lastSpan.remove();
+            else lastSpan.textContent = chars.join("");
+          }
+        }
+      });
+
+      editor.addEventListener("paste", (ev) => {
+        pasteCount++;
+        const text =
+          (ev as unknown as MockClipboardEvent).clipboardData?.getData("text/plain") ?? "";
+        ev.preventDefault();
+
+        // Live Douyin quirk: lone `paste("\n")` does NOT split `.ace-line`!
+        if (text === "\n") {
+          return;
+        }
+
+        // Initial multi-line description replace when editor is empty
+        if (editor.querySelectorAll(".ace-line").length === 0) {
+          editor.innerHTML = "";
+          for (const line of text.split("\n")) {
+            editor.appendChild(makeAceLine(line));
+          }
+          return;
+        }
+
+        // Insert strictly at CURRENT DOM selection (reproducing offset-0 splice if caret wasn't rescued!)
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0 || !editor.contains(sel.anchorNode)) return;
+        const node = sel.anchorNode!;
+        const offset = sel.anchorOffset;
+
+        if (node.nodeType === Node.TEXT_NODE) {
+          const parentEl = node.parentElement;
+          if (parentEl?.getAttribute("data-enter") === "true") {
+            const span = document.createElement("span");
+            span.setAttribute("data-string", "true");
+            span.textContent = text;
+            parentEl.parentElement!.insertBefore(span, parentEl);
+            const r = document.createRange();
+            r.setStart(span.firstChild!, text.length);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+          } else {
+            const cur = node.textContent ?? "";
+            node.textContent = cur.slice(0, offset) + text + cur.slice(offset);
+            const r = document.createRange();
+            r.setStart(node, offset + text.length);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+          }
+        } else {
+          const lastLine = editor.querySelector<HTMLElement>(".ace-line:last-child")!;
+          const inner = lastLine.firstElementChild as HTMLElement;
+          const enter = inner.querySelector<HTMLElement>('span[data-enter="true"]')!;
+          const span = document.createElement("span");
+          span.setAttribute("data-string", "true");
+          span.textContent = text;
+          inner.insertBefore(span, enter);
+        }
+
+        // Check if last `.ace-line` now ends with `#<query>` -> fire async RPC suggest
+        const lastLine = editor.querySelector<HTMLElement>(".ace-line:last-child")!;
+        const cleanLine = (lastLine.textContent ?? "").replace(/\u200B/g, "");
+        const m = cleanLine.match(/#([^\s#]+)$/);
+        if (m && opts.rpcMode === "exact_suggest") {
+          const query = m[1];
+          setTimeout(() => {
+            mountActiveSuggest([query, `${query}讲解`]);
+          }, 15);
+        } else if (m && opts.rpcMode === "fail_first_then_cleanup") {
+          const query = m[1];
+          if (failFirstSeen.has(query)) {
+            setTimeout(() => {
+              mountActiveSuggest([query]);
+            }, 15);
+          } else {
+            failFirstSeen.add(query);
+          }
+        }
+      });
+
+      const getLinesWithoutPills = () =>
+        Array.from(editor.querySelectorAll<HTMLElement>(".ace-line")).map((line) => {
+          const clone = line.cloneNode(true) as HTMLElement;
+          clone.querySelectorAll('[data-mention="#"]').forEach((p) => p.remove());
+          return (clone.textContent ?? "").replace(/\u200B/g, "");
+        });
+
+      const getLineFullTexts = () =>
+        Array.from(editor.querySelectorAll<HTMLElement>(".ace-line")).map((line) =>
+          (line.textContent ?? "").replace(/\u200B/g, ""),
+        );
+
+      return {
+        editor,
+        getPills: () =>
+          Array.from(editor.querySelectorAll<HTMLElement>('[data-mention="#"]')).map((p) =>
+            p.textContent?.trim(),
+          ),
+        getLinesWithoutPills,
+        getLineFullTexts,
+        getCounts: () => ({ pasteCount, btnClickCount }),
+      };
+    };
+
+    try {
+      const geoDesc =
+        "第一段：大气的组成与干洁空气成分。\n结尾两张表做小结，有课堂小测，下节课讲大气受热过程和大气运动。";
+      const geoTags = [
+        "高中地理",
+        "必修一",
+        "大气的组成和垂直分层",
+        "地理知识讲解",
+        "人教版",
+      ];
+
+      // 1. `append_newline` (default): reproduces exact `job-0f90aaddce1c` work
+      const h1 = mountRealisticDouyinEditorKit({ rpcMode: "exact_suggest" });
+      const work1 = createTestWork({
+        common: { ...createTestWork().common, description: geoDesc, tags: geoTags },
+      });
+      const rep1 = await douyinAdapter.fill({
+        work: work1,
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: true,
+          fillTags: true,
+          tagPlacement: "append_newline",
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+
+      expect(rep1.steps.find((s) => s.step === "description")?.status).toBe("success");
+      const tagStep1 = rep1.steps.find((s) => s.step === "tags");
+      expect(tagStep1?.status).toBe("success");
+      expect(h1.getPills()).toEqual([
+        "#高中地理",
+        "#必修一",
+        "#大气的组成和垂直分层",
+        "#地理知识讲解",
+        "#人教版",
+      ]);
+      // Strictly 3 `.ace-line` blocks: para 1, para 2 (completely untouched!), and 1 single inline tag line!
+      const lines1 = h1.getLineFullTexts();
+      expect(lines1).toHaveLength(3);
+      expect(lines1[0]).toBe("第一段：大气的组成与干洁空气成分。");
+      expect(lines1[1]).toBe("结尾两张表做小结，有课堂小测，下节课讲大气受热过程和大气运动。");
+      // ZERO plain-text tag duplicates anywhere (neither before 结尾两张表 nor next to #pills!)
+      const plainOnly1 = h1.getLinesWithoutPills();
+      expect(plainOnly1[1]).toBe(
+        "结尾两张表做小结，有课堂小测，下节课讲大气受热过程和大气运动。",
+      );
+      expect(plainOnly1[2].trim()).toBe("");
+      // Exactly 5 `#添加话题` clicks & 6 pastes (1 description + 5 tags — zero retry storm or double spaces!)
+      expect(h1.getCounts().btnClickCount).toBe(5);
+      expect(h1.getCounts().pasteCount).toBe(6);
+
+      // 2. `append_inline`: tags stay strictly AFTER `结尾两张表做小结...` (NEVER spliced at offset 0!)
+      const h2 = mountRealisticDouyinEditorKit({ rpcMode: "exact_suggest" });
+      const rep2 = await douyinAdapter.fill({
+        work: work1,
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: true,
+          fillTags: true,
+          tagPlacement: "append_inline",
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+
+      expect(rep2.steps.find((s) => s.step === "tags")?.status).toBe("success");
+      expect(h2.getPills()).toEqual([
+        "#高中地理",
+        "#必修一",
+        "#大气的组成和垂直分层",
+        "#地理知识讲解",
+        "#人教版",
+      ]);
+      const lines2 = h2.getLineFullTexts();
+      expect(lines2).toHaveLength(2);
+      expect(
+        lines2[1].startsWith(
+          "结尾两张表做小结，有课堂小测，下节课讲大气受热过程和大气运动。",
+        ),
+      ).toBe(true);
+      // Stripping pills leaves ONLY the untouched description paragraph + spaces (zero duplicate tag text!)
+      expect(h2.getLinesWithoutPills()[1].trim()).toBe(
+        "结尾两张表做小结，有课堂小测，下节课讲大气受热过程和大气运动。",
+      );
+
+      // 3. Space-key inline commit fallback (offline/custom tags with no dropdown popup -> fast, inline, zero duplicates!)
+      const h3 = mountRealisticDouyinEditorKit({ rpcMode: "space_commit" });
+      const rep3 = await douyinAdapter.fill({
+        work: createTestWork({
+          common: {
+            ...createTestWork().common,
+            description: "正文段落",
+            tags: ["冷门地理话题", "自建标签二"],
+          },
+        }),
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: true,
+          fillTags: true,
+          tagPlacement: "append_newline",
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+      expect(rep3.steps.find((s) => s.step === "tags")?.status).toBe("success");
+      expect(h3.getPills()).toEqual(["#冷门地理话题", "#自建标签二"]);
+      expect(h3.getLineFullTexts()).toHaveLength(2);
+      expect(h3.getLinesWithoutPills()[1].trim()).toBe("");
+
+      // 4. Enter fallback stray-newline collapse: if Enter commits pill + creates an extra empty `.ace-line`,
+      //    Backspace collapses the stray empty line so tags remain on ONE tag line with zero duplicates!
+      const h4 = mountRealisticDouyinEditorKit({ rpcMode: "enter_commit_with_newline" });
+      const rep4 = await douyinAdapter.fill({
+        work: createTestWork({
+          common: {
+            ...createTestWork().common,
+            description: "章节小结正文",
+            tags: ["高中地理", "必修一"],
+          },
+        }),
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: true,
+          fillTags: true,
+          tagPlacement: "append_newline",
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+      expect(rep4.steps.find((s) => s.step === "tags")?.status).toBe("success");
+      expect(h4.getPills()).toEqual(["#高中地理", "#必修一"]);
+      expect(h4.getLineFullTexts()).toHaveLength(2);
+      expect(h4.getLinesWithoutPills()[1].trim()).toBe("");
+
+      // 5. Cleanup-gated retry: when attempt 1 fails leaving uncommitted `#高中地理`, cleanup erases
+      //    the uncommitted tail before attempt 2 succeeds -> ZERO duplicate plain text!
+      const h5 = mountRealisticDouyinEditorKit({ rpcMode: "fail_first_then_cleanup" });
+      const rep5 = await douyinAdapter.fill({
+        work: createTestWork({
+          common: {
+            ...createTestWork().common,
+            description: "地理正文",
+            tags: ["高中地理", "人教版"],
+          },
+        }),
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: true,
+          fillTags: true,
+          tagPlacement: "append_newline",
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+      expect(rep5.steps.find((s) => s.step === "tags")?.status).toBe("success");
+      expect(h5.getPills()).toEqual(["#高中地理", "#人教版"]);
+      expect(h5.getLinesWithoutPills()[0]).toBe("地理正文");
+      expect(h5.getLinesWithoutPills()[1].trim()).toBe("");
+
+      // 6. Uncleanable failure guard: if attempt 1 leaves uncommitted `#卡住标签` and editor ignores
+      //    cleanup, NEVER blindly retry and duplicate plain text!
+      const h6 = mountRealisticDouyinEditorKit({ rpcMode: "stuck_uncleanable" });
+      const rep6 = await douyinAdapter.fill({
+        work: createTestWork({
+          common: {
+            ...createTestWork().common,
+            description: "正文",
+            tags: ["卡住标签"],
+          },
+        }),
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: true,
+          fillTags: true,
+          tagPlacement: "append_newline",
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+      expect(rep6.steps.find((s) => s.step === "tags")?.status).toBe("warning");
+      expect(h6.getCounts().btnClickCount).toBe(1);
+      const full6 = h6.getLineFullTexts().join("\n");
+      expect(full6.match(/卡住标签/g)?.length).toBe(1);
+    } finally {
+      (globalThis as unknown as Record<string, unknown>).ClipboardEvent = origClipboardEvent;
+      (globalThis as unknown as Record<string, unknown>).DataTransfer = origDataTransfer;
+    }
+  });
+  it("waits for the slow hashtag RPC to replace the stale 热点 list before committing (never presses Enter/Space on the stale list)", async () => {
+    setDomEngineFastMode(false);
+    const origClipboardEvent = globalThis.ClipboardEvent;
+    const origDataTransfer = globalThis.DataTransfer;
+    class MockDataTransfer {
+      private store = new Map<string, string>();
+      setData(type: string, val: string) {
+        this.store.set(type, val);
+      }
+      getData(type: string) {
+        return this.store.get(type) ?? "";
+      }
+    }
+    class MockClipboardEvent extends Event {
+      clipboardData: MockDataTransfer | null;
+      constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; clipboardData?: MockDataTransfer }) {
+        super(type, init);
+        this.clipboardData = init?.clipboardData ?? null;
+      }
+    }
+    (globalThis as unknown as Record<string, unknown>).DataTransfer = MockDataTransfer;
+    (globalThis as unknown as Record<string, unknown>).ClipboardEvent = MockClipboardEvent;
+
+    try {
+      document.body.innerHTML = `
+        <div class="zone-container editor-kit-container" data-slate-editor="true" contenteditable="true"></div>
+        <div class="toolbar-comp-button-container-FoZUGL">
+          <div class="toolbar-button-spPS4r">#添加话题</div>
+        </div>
+        <button type="button" id="dy-pub">发布</button>
+      `;
+      const editor = document.querySelector<HTMLElement>(".zone-container")!;
+      const tagBtn = document.querySelector<HTMLElement>(".toolbar-button-spPS4r")!;
+      let mentionMode = false;
+      let rpcResolved = false;
+      let commitKeysBeforeResults = 0;
+
+      const mountSuggest = (items: string[]) => {
+        document.querySelectorAll(".mention-suggest-mount-dom").forEach((n) => n.remove());
+        const mount = document.createElement("div");
+        mount.className = "mention-suggest-mount-dom";
+        mount.innerHTML = items
+          .map(
+            (name) =>
+              `<div class="tag-hash-o0tpyE"><span class="tag-hash-view-name-DwMEe8">${name}</span></div>`,
+          )
+          .join("");
+        document.body.appendChild(mount);
+        mount.querySelectorAll<HTMLElement>(".tag-hash-o0tpyE").forEach((item) => {
+          item.addEventListener("click", () => {
+            const pill = document.createElement("div");
+            pill.setAttribute("data-mention", "#");
+            pill.textContent = `#${item.textContent!.trim()}`;
+            editor.appendChild(pill);
+            mentionMode = false;
+            mount.remove();
+          });
+        });
+      };
+
+      tagBtn.addEventListener("click", () => {
+        mentionMode = true;
+        mountSuggest(["热点", "热点新闻事件"]);
+      });
+      editor.addEventListener("keydown", (ev) => {
+        const key = (ev as KeyboardEvent).key;
+        if ((key === "Enter" || key === " ") && !rpcResolved) commitKeysBeforeResults++;
+      });
+      editor.addEventListener("paste", (ev) => {
+        ev.preventDefault();
+        const text = (ev as unknown as MockClipboardEvent).clipboardData?.getData("text/plain") ?? "";
+        if (!mentionMode || !text.trim()) return;
+        const query = text.trim();
+        // Slow network: search RPC takes 2.6s (longer than the old fixed 2.2s wait)
+        setTimeout(() => {
+          rpcResolved = true;
+          if (mentionMode) mountSuggest([`${query}知识`, query]);
+        }, 2600);
+      });
+
+      const work = createTestWork({
+        common: { ...createTestWork().common, description: "", tags: ["八年级地理"] },
+      });
+      const report = await douyinAdapter.fill({
+        work,
+        options: createFullFillOptions({
+          uploadCover: false,
+          fillTitle: false,
+          fillDescription: false,
+          fillTags: true,
+          fillOriginal: false,
+          fillChapters: false,
+          fillExtra: false,
+          fillSchedule: false,
+        }),
+        doc: document,
+      });
+
+      const pills = Array.from(editor.querySelectorAll('[data-mention="#"]')).map((e) => e.textContent);
+      expect(pills).toEqual(["#八年级地理"]);
+      expect(commitKeysBeforeResults).toBe(0);
+      expect(report.steps.find((s) => s.step === "tags")?.status).toBe("success");
+    } finally {
+      (globalThis as unknown as Record<string, unknown>).ClipboardEvent = origClipboardEvent;
+      (globalThis as unknown as Record<string, unknown>).DataTransfer = origDataTransfer;
+    }
+  }, 20000);
+
+  it("injects the 3:4 cover into step 2's own upload area when step 1's selectArea stays mounted (hidden) in the 2-step wizard", async () => {
+    let horizUploaded = "";
+    let vertUploaded = "";
+    let step1GotPortrait = false;
+
+    document.body.innerHTML = `
+      <div class="content-upload-new">
+        <div class="coverControl-CjlzqC"><div class="cover-Jg3T4p">选择封面</div><div class="cover-tip-YkBvmu">横封面4:3</div></div>
+        <div class="coverControl-CjlzqC"><div class="cover-Jg3T4p">选择封面</div><div class="cover-tip-YkBvmu">竖封面3:4</div></div>
+      </div>
+      <button type="button" id="dy-pub">发布</button>
+    `;
+
+    const openWizard = () => {
+      const modal = document.createElement("div");
+      modal.className = "dy-creator-content-modal";
+      modal.innerHTML = `
+        <div class="dy-creator-content-modal-body">
+          <div class="steps-cgzd9T">
+            <div class="step-dXVbPX step-active-aa"><span>设置横封面</span></div>
+            <div class="step-dXVbPX"><span>设置竖封面</span></div>
+          </div>
+          <div class="selectArea-BCIYQD step1-area">
+            <div class="semi-upload">点击上传文件<input class="semi-upload-hidden-input" type="file" accept="image/png,image/jpeg" /></div>
+          </div>
+          <div class="buttons-BoCvr4">
+            <button type="button" class="semi-button finish-btn">完成</button>
+            <button type="button" class="semi-button next-btn">设置竖封面</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+      const body = modal.querySelector<HTMLElement>(".dy-creator-content-modal-body")!;
+      const step1Input = modal.querySelector<HTMLInputElement>(".step1-area input")!;
+      step1Input.addEventListener("change", () => {
+        const name = step1Input.files?.[0]?.name ?? "";
+        if (name.includes("3x4")) step1GotPortrait = true;
+        else horizUploaded = name;
+      });
+      const nextBtn = modal.querySelector<HTMLButtonElement>(".next-btn")!;
+      nextBtn.addEventListener("click", () => {
+        // Step 2 renders its own selectArea AFTER the existing (now hidden) step-1 area, a bit later
+        setTimeout(() => {
+          modal.querySelector<HTMLElement>(".step1-area")!.hidden = true;
+          const area2 = document.createElement("div");
+          area2.className = "selectArea-XyZ123 step2-area";
+          area2.innerHTML = `<div class="semi-upload">点击上传文件<input class="semi-upload-hidden-input" type="file" accept="image/png,image/jpeg" /></div>`;
+          body.insertBefore(area2, modal.querySelector(".buttons-BoCvr4"));
+          const step2Input = area2.querySelector<HTMLInputElement>("input")!;
+          step2Input.addEventListener("change", () => {
+            vertUploaded = step2Input.files?.[0]?.name ?? "";
+          });
+          nextBtn.remove();
+        }, 5);
+      });
+      modal.querySelector<HTMLButtonElement>(".finish-btn")!.addEventListener("click", () => modal.remove());
+    };
+
+    document
+      .querySelectorAll<HTMLElement>(".coverControl-CjlzqC .cover-Jg3T4p")
+      .forEach((c) => c.addEventListener("click", openWizard));
+
+    const report = await douyinAdapter.fill({
+      work: createTestWork(),
+      options: createFullFillOptions({
+        uploadCover: true,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillChapters: false,
+        fillExtra: false,
+        fillSchedule: false,
+      }),
+      fourByThreeCoverAsset: createDummyImageAsset("lesson-4x3.jpg"),
+      portraitCoverAsset: createDummyImageAsset("lesson-3x4.png"),
+      doc: document,
+    });
+
+    expect(report.steps.find((s) => s.step === "cover")?.status).toBe("success");
+    expect(horizUploaded).toBe("lesson-4x3.jpg");
+    expect(vertUploaded).toBe("lesson-3x4.png");
+    expect(step1GotPortrait).toBe(false);
+  });
 });

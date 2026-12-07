@@ -977,4 +977,705 @@ describe("xiaohongshuAdapter", () => {
       { time: "00:26", title: "整数概念" },
     ]);
   });
+
+  it("commits chapter titles into parent ChapterModal via Enter keydown even when document is unfocused (el.blur() suppressed)", async () => {
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">添加章节</div>
+      </div>
+    `;
+
+    // Model real Xiaohongshu ChapterModal parent `s.value` array:
+    // Each row starts with `text: ""` and ONLY commits into parent on `Enter` keydown or explicit `blur` event.
+    // Simulate Chrome Side Panel unfocused behavior by making native `el.blur()` a no-op!
+    const parentRows: Array<{ time: number; text: string; description: string; isEditing: boolean }> = [];
+    let savedRows: typeof parentRows = [];
+    const toasts: string[] = [];
+
+    document.querySelector<HTMLElement>(".chapter-container .add-box")!.addEventListener("click", () => {
+      const modal = document.createElement("div");
+      modal.className = "d-modal creator-chapter-content";
+      modal.innerHTML = `
+        <video></video>
+        <div class="chapter-list">
+          <div class="chapter-list-title">已添加 0 个章节</div>
+          <div class="chapter-items"></div>
+        </div>
+        <button class="d-button add-chapter-btn">添加章节</button>
+        <button class="d-button confirm-button">保存章节</button>
+      `;
+      document.body.appendChild(modal);
+
+      const video = modal.querySelector<HTMLVideoElement>("video")!;
+      let currentSec = 0;
+      Object.defineProperty(video, "duration", { value: 600, configurable: true });
+      Object.defineProperty(video, "readyState", { value: 4, configurable: true });
+      Object.defineProperty(video, "currentTime", {
+        get: () => currentSec,
+        set: (v: number) => {
+          currentSec = v;
+        },
+        configurable: true,
+      });
+      video.pause = () => {};
+
+      const itemsEl = modal.querySelector<HTMLElement>(".chapter-items")!;
+      const addBtn = modal.querySelector<HTMLButtonElement>(".add-chapter-btn")!;
+
+      addBtn.addEventListener("click", () => {
+        const row = { time: Math.round(currentSec), text: "", description: "", isEditing: true };
+        parentRows.push(row);
+        const item = document.createElement("div");
+        item.className = "chapter-item";
+        item.setAttribute("is-confirmed", "false");
+        const mm = String(Math.floor(row.time / 60)).padStart(2, "0");
+        const ss = String(row.time % 60).padStart(2, "0");
+        item.innerHTML = `
+          <input class="time-field minutes-field" value="${mm}" />
+          <input class="time-field" value="${ss}" />
+          <input class="title-field" maxlength="11" />
+          <textarea class="description-field" maxlength="100"></textarea>
+        `;
+
+        const tfs = item.querySelectorAll<HTMLInputElement>(".time-field");
+        const titleEl = item.querySelector<HTMLInputElement>(".title-field")!;
+        const descEl = item.querySelector<HTMLTextAreaElement>(".description-field")!;
+        // Suppress native el.blur() (Chrome Side Panel unfocused tab behavior)
+        titleEl.blur = () => {};
+        descEl.blur = () => {};
+        tfs[0].blur = () => {};
+        tfs[1].blur = () => {};
+
+        const commit = () => {
+          row.time = (parseInt(tfs[0].value, 10) || 0) * 60 + (parseInt(tfs[1].value, 10) || 0);
+          row.text = titleEl.value.trim();
+          row.description = descEl.value.trim();
+          row.isEditing = false;
+          item.setAttribute("is-confirmed", "true");
+        };
+
+        titleEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commit();
+          }
+        });
+        itemsEl.appendChild(item);
+      });
+
+      modal.querySelector<HTMLButtonElement>(".confirm-button")!.addEventListener("click", () => {
+        const empty = parentRows.find((r) => !r.text.trim());
+        if (empty) {
+          toasts.push("章节名称不能为空");
+          const toast = document.createElement("div");
+          toast.className = "d-toast";
+          toast.textContent = "章节名称不能为空";
+          document.body.appendChild(toast);
+          return;
+        }
+        savedRows = parentRows.map((r) => ({ ...r }));
+        modal.remove();
+      });
+    });
+
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        chapters: [
+          { time: "00:00", title: "引言", description: "介绍本节内容" },
+          { time: "00:26", title: "有理数", description: "讲解有理数概念" },
+          { time: "03:44", title: "数轴", description: "数轴三要素" },
+        ],
+      },
+    });
+
+    const report = await xiaohongshuAdapter.fill({
+      work,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillExtra: false,
+        fillSchedule: false,
+        fillChapters: true,
+      }),
+      doc: document,
+    });
+
+    expect(toasts).toEqual([]);
+    expect(report.steps.find((s) => s.step === "chapters")?.status).toBe("success");
+    expect(savedRows).toHaveLength(3);
+    expect(savedRows.map((r) => r.text)).toEqual(["引言", "有理数", "数轴"]);
+    expect(savedRows.map((r) => r.description)).toEqual([
+      "介绍本节内容",
+      "讲解有理数概念",
+      "数轴三要素",
+    ]);
+  });
+
+  it("handles redesigned live Xiaohongshu chapter card (button.smart-generate-btn + span.add-chapter-title + span.add-chapter-desc without .add-box) across 9 chapters of a 16+ min video and NEVER clicks smart-generate-btn", async () => {
+    let smartGenerateClicks = 0;
+    let publishClicks = 0;
+    let savedRows: Array<{ time: string; title: string }> = [];
+
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="chapter-manual-card" role="button">
+          <span class="add-chapter-title">添加章节</span>
+          <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+        </div>
+        <button type="button" class="smart-generate-btn">智能生成章节</button>
+      </div>
+      <button type="button" id="xhs-pub">发布笔记</button>
+    `;
+
+    document.getElementById("xhs-pub")!.addEventListener("click", () => {
+      publishClicks++;
+    });
+    document.querySelector<HTMLButtonElement>(".smart-generate-btn")!.addEventListener("click", () => {
+      smartGenerateClicks++;
+    });
+
+    document.querySelector<HTMLElement>(".chapter-manual-card")!.addEventListener("click", () => {
+      if (document.querySelector(".creator-chapter-content")) return;
+      const modal = document.createElement("div");
+      modal.className = "d-modal creator-chapter-content";
+      modal.innerHTML = `
+        <video></video>
+        <div class="chapter-list">
+          <div class="chapter-list-title">已添加 0 个章节</div>
+          <div class="chapter-items"></div>
+        </div>
+        <button type="button" class="d-button add-chapter-btn">添加章节</button>
+        <button type="button" class="d-button cancel-button">取消</button>
+        <button type="button" class="d-button confirm-button">保存章节</button>
+      `;
+      document.body.appendChild(modal);
+
+      const video = modal.querySelector<HTMLVideoElement>("video")!;
+      let curTime = 0;
+      Object.defineProperty(video, "duration", { value: 990, configurable: true });
+      Object.defineProperty(video, "readyState", { value: 4, configurable: true });
+      Object.defineProperty(video, "currentTime", {
+        get: () => curTime,
+        set: (v: number) => {
+          curTime = v;
+        },
+        configurable: true,
+      });
+      video.pause = () => {};
+
+      const itemsEl = modal.querySelector<HTMLElement>(".chapter-items")!;
+      modal.querySelector<HTMLElement>(".chapter-list-title")!.addEventListener("click", () => {
+        itemsEl.querySelectorAll(".chapter-item").forEach((it) => it.setAttribute("is-confirmed", "true"));
+      });
+
+      modal.querySelector<HTMLButtonElement>(".add-chapter-btn")!.addEventListener("click", () => {
+        const sec = Math.floor(video.currentTime || 0);
+        const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+        const ss = String(sec % 60).padStart(2, "0");
+        const item = document.createElement("div");
+        item.className = "chapter-item";
+        item.setAttribute("is-confirmed", "false");
+        item.innerHTML = `
+          <input class="time-field minutes-field" value="${mm}" />
+          <input class="time-field" value="${ss}" />
+          <input class="title-field" maxlength="11" />
+          <textarea class="description-field" maxlength="100"></textarea>
+        `;
+        itemsEl.appendChild(item);
+      });
+
+      modal.querySelector<HTMLButtonElement>(".confirm-button")!.addEventListener("click", () => {
+        savedRows = Array.from(itemsEl.querySelectorAll<HTMLElement>(".chapter-item")).map((it) => {
+          const tfs = it.querySelectorAll<HTMLInputElement>(".time-field");
+          return {
+            time: `${tfs[0].value}:${tfs[1].value}`,
+            title: it.querySelector<HTMLInputElement>(".title-field")!.value,
+          };
+        });
+        modal.remove();
+      });
+    });
+
+    const nineChapters = [
+      { time: "00:00", title: "引言" },
+      { time: "01:32", title: "大气的组成" },
+      { time: "03:37", title: "污染与二氧化碳" },
+      { time: "05:07", title: "高原与含氧量" },
+      { time: "06:59", title: "分层与对流层" },
+      { time: "09:24", title: "平流层" },
+      { time: "11:16", title: "高层大气" },
+      { time: "13:28", title: "保护臭氧层" },
+      { time: "15:47", title: "小结与小测" },
+    ];
+
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        chapters: nineChapters,
+      },
+    });
+
+    const report = await xiaohongshuAdapter.fill({
+      work,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillExtra: false,
+        fillSchedule: false,
+        fillChapters: true,
+      }),
+      doc: document,
+    });
+
+    const chStep = report.steps.find((s) => s.step === "chapters");
+    expect(chStep?.status).toBe("success");
+    expect(chStep?.selectorUsed).toBe(".creator-chapter-content");
+    expect(smartGenerateClicks).toBe(0);
+    expect(publishClicks).toBe(0);
+    expect(savedRows).toEqual(nineChapters);
+  });
+
+  it("opens chapter modal cleanly both when @click moved off .add-box onto inner manual wrapper AND when .add-box uses @click.self alongside button.smart-generate-btn", async () => {
+    const mountModal = (onSave: (rows: Array<{ time: string; title: string }>) => void) => {
+      if (document.querySelector(".creator-chapter-content")) return;
+      const modal = document.createElement("div");
+      modal.className = "d-modal creator-chapter-content";
+      modal.innerHTML = `
+        <video></video>
+        <div class="chapter-list">
+          <div class="chapter-list-title">已添加 0 个章节</div>
+          <div class="chapter-items"></div>
+        </div>
+        <button type="button" class="d-button add-chapter-btn">添加章节</button>
+        <button type="button" class="d-button confirm-button">保存章节</button>
+      `;
+      document.body.appendChild(modal);
+
+      const itemsEl = modal.querySelector<HTMLElement>(".chapter-items")!;
+      modal.querySelector<HTMLElement>(".chapter-list-title")!.addEventListener("click", () => {
+        itemsEl.querySelectorAll(".chapter-item").forEach((it) => it.setAttribute("is-confirmed", "true"));
+      });
+      modal.querySelector<HTMLButtonElement>(".add-chapter-btn")!.addEventListener("click", () => {
+        const item = document.createElement("div");
+        item.className = "chapter-item";
+        item.setAttribute("is-confirmed", "false");
+        item.innerHTML = `
+          <input class="time-field minutes-field" />
+          <input class="time-field" />
+          <input class="title-field" maxlength="11" />
+        `;
+        itemsEl.appendChild(item);
+      });
+      modal.querySelector<HTMLButtonElement>(".confirm-button")!.addEventListener("click", () => {
+        onSave(
+          Array.from(itemsEl.querySelectorAll<HTMLElement>(".chapter-item")).map((it) => {
+            const tfs = it.querySelectorAll<HTMLInputElement>(".time-field");
+            return {
+              time: `${tfs[0].value}:${tfs[1].value}`,
+              title: it.querySelector<HTMLInputElement>(".title-field")!.value,
+            };
+          }),
+        );
+        modal.remove();
+      });
+    };
+
+    const chaptersOnlyOpts = createFullFillOptions({
+      uploadCover: false,
+      fillTitle: false,
+      fillDescription: false,
+      fillTags: false,
+      fillOriginal: false,
+      fillExtra: false,
+      fillSchedule: false,
+      fillChapters: true,
+    });
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        chapters: [
+          { time: "00:00", title: "开篇引言" },
+          { time: "02:15", title: "核心概念" },
+        ],
+      },
+    });
+
+    // Sub-case A: `.add-box` is a dead layout wrapper; `@click` lives ONLY on inner `.manual-entry` next to `button.smart-generate-btn`
+    let smartClicksA = 0;
+    let savedA: Array<{ time: string; title: string }> = [];
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">
+          <div class="manual-entry">
+            <span class="add-chapter-title">添加章节</span>
+            <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+          </div>
+          <button type="button" class="smart-generate-btn">智能生成章节</button>
+        </div>
+      </div>
+    `;
+    document.querySelector(".smart-generate-btn")!.addEventListener("click", () => smartClicksA++);
+    document.querySelector(".manual-entry")!.addEventListener("click", () => {
+      mountModal((rows) => {
+        savedA = rows;
+      });
+    });
+
+    const repA = await xiaohongshuAdapter.fill({ work, options: chaptersOnlyOpts, doc: document });
+    expect(repA.steps.find((s) => s.step === "chapters")?.status).toBe("success");
+    expect(smartClicksA).toBe(0);
+    expect(savedA).toEqual([
+      { time: "00:00", title: "开篇引言" },
+      { time: "02:15", title: "核心概念" },
+    ]);
+
+    // Sub-case B: `.add-box` uses `@click.self` (ignores bubbled clicks from `span.add-chapter-title`) -> retries onto `.add-box` directly!
+    let smartClicksB = 0;
+    let savedB: Array<{ time: string; title: string }> = [];
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">
+          <span class="add-chapter-title">添加章节</span>
+          <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+        </div>
+        <button type="button" class="smart-generate-btn">智能生成章节</button>
+      </div>
+    `;
+    document.querySelector(".smart-generate-btn")!.addEventListener("click", () => smartClicksB++);
+    const addBoxB = document.querySelector<HTMLElement>(".add-box")!;
+    addBoxB.addEventListener("click", (e) => {
+      if (e.target !== addBoxB) return; // simulates Vue @click.self
+      mountModal((rows) => {
+        savedB = rows;
+      });
+    });
+
+    const repB = await xiaohongshuAdapter.fill({ work, options: chaptersOnlyOpts, doc: document });
+    expect(repB.steps.find((s) => s.step === "chapters")?.status).toBe("success");
+    expect(smartClicksB).toBe(0);
+    expect(savedB).toEqual([
+      { time: "00:00", title: "开篇引言" },
+      { time: "02:15", title: "核心概念" },
+    ]);
+  });
+
+  it("recovers when background tab pauses Vue <Transition> modal at opacity:0 (ignoring pre-mounted display:none modal) and saves chapters cleanly", async () => {
+    let smartClicks = 0;
+    let savedRows: Array<{ time: string; title: string }> = [];
+
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">
+          <span class="add-chapter-title">添加章节</span>
+          <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+        </div>
+        <button type="button" class="smart-generate-btn">智能生成章节</button>
+      </div>
+      <div class="d-modal" style="display: none;">
+        <div class="creator-chapter-content">
+          <button class="add-chapter-btn">添加章节</button>
+          <button class="confirm-button">保存章节</button>
+        </div>
+      </div>
+    `;
+
+    document.querySelector(".smart-generate-btn")!.addEventListener("click", () => smartClicks++);
+
+    // Simulate background/occluded tab where Vue <Transition> mounts modal async and stays at opacity: 0
+    document.querySelector<HTMLElement>(".chapter-container .add-box")!.addEventListener("click", () => {
+      setTimeout(() => {
+        const wrapper = document.createElement("div");
+        wrapper.className = "d-modal chapter-enter-from";
+        wrapper.style.opacity = "0";
+        wrapper.innerHTML = `
+          <div class="creator-chapter-content">
+            <video></video>
+            <div class="chapter-list">
+              <div class="chapter-list-title">已添加 0 个章节</div>
+              <div class="chapter-items"></div>
+            </div>
+            <button type="button" class="d-button add-chapter-btn">添加章节</button>
+            <button type="button" class="d-button confirm-button">保存章节</button>
+          </div>
+        `;
+        document.body.appendChild(wrapper);
+
+        const itemsEl = wrapper.querySelector<HTMLElement>(".chapter-items")!;
+        wrapper.querySelector<HTMLButtonElement>(".add-chapter-btn")!.addEventListener("click", () => {
+          const item = document.createElement("div");
+          item.className = "chapter-item";
+          item.setAttribute("is-confirmed", "false");
+          item.innerHTML = `
+            <input class="time-field minutes-field" />
+            <input class="time-field" />
+            <input class="title-field" maxlength="11" />
+          `;
+          itemsEl.appendChild(item);
+        });
+        wrapper.querySelector<HTMLButtonElement>(".confirm-button")!.addEventListener("click", () => {
+          savedRows = Array.from(itemsEl.querySelectorAll<HTMLElement>(".chapter-item")).map((it) => {
+            const tfs = it.querySelectorAll<HTMLInputElement>(".time-field");
+            return {
+              time: `${tfs[0].value}:${tfs[1].value}`,
+              title: it.querySelector<HTMLInputElement>(".title-field")!.value,
+            };
+          });
+          wrapper.remove();
+        });
+      }, 20);
+    });
+
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        chapters: [
+          { time: "00:00", title: "引言" },
+          { time: "05:07", title: "高原与含氧量" },
+        ],
+      },
+    });
+
+    const report = await xiaohongshuAdapter.fill({
+      work,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillExtra: false,
+        fillSchedule: false,
+        fillChapters: true,
+      }),
+      doc: document,
+    });
+
+    const chStep = report.steps.find((s) => s.step === "chapters");
+    expect(chStep?.status).toBe("success");
+    expect(smartClicks).toBe(0);
+    expect(savedRows).toEqual([
+      { time: "00:00", title: "引言" },
+      { time: "05:07", title: "高原与含氧量" },
+    ]);
+  });
+
+  it("reuses pre-populated empty 00:00 row, supports renamed chapter modal class, and warns cleanly with platform toast + DOM clues without clicking smart-generate-btn when modal never opens", async () => {
+    const chaptersOnlyOpts = createFullFillOptions({
+      uploadCover: false,
+      fillTitle: false,
+      fillDescription: false,
+      fillTags: false,
+      fillOriginal: false,
+      fillExtra: false,
+      fillSchedule: false,
+      fillChapters: true,
+    });
+
+    // Part 1: Renamed modal container class (`.d-modal.video-chapter-modal`) + pre-populated empty 00:00 row
+    let savedRows: Array<{ time: string; title: string }> = [];
+    let addBtnClicks = 0;
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">
+          <span class="add-chapter-title">添加章节</span>
+          <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+        </div>
+        <button type="button" class="smart-generate-btn">智能生成章节</button>
+      </div>
+    `;
+    document.querySelector<HTMLElement>(".add-box")!.addEventListener("click", () => {
+      if (document.querySelector(".video-chapter-modal")) return;
+      const modal = document.createElement("div");
+      modal.className = "d-modal video-chapter-modal";
+      modal.innerHTML = `
+        <video></video>
+        <div class="chapter-list">
+          <div class="chapter-items">
+            <div class="chapter-item" is-confirmed="false">
+              <input class="time-field minutes-field" value="00" />
+              <input class="time-field" value="00" />
+              <input class="title-field" maxlength="11" value="" />
+            </div>
+          </div>
+        </div>
+        <button type="button" class="d-button add-chapter-btn">添加章节</button>
+        <button type="button" class="d-button">保存章节</button>
+      `;
+      document.body.appendChild(modal);
+
+      const itemsEl = modal.querySelector<HTMLElement>(".chapter-items")!;
+      modal.querySelector<HTMLButtonElement>(".add-chapter-btn")!.addEventListener("click", () => {
+        addBtnClicks++;
+        const item = document.createElement("div");
+        item.className = "chapter-item";
+        item.setAttribute("is-confirmed", "false");
+        item.innerHTML = `
+          <input class="time-field minutes-field" />
+          <input class="time-field" />
+          <input class="title-field" maxlength="11" />
+        `;
+        itemsEl.appendChild(item);
+      });
+      const saveBtn = Array.from(modal.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "保存章节",
+      )!;
+      saveBtn.addEventListener("click", () => {
+        savedRows = Array.from(itemsEl.querySelectorAll<HTMLElement>(".chapter-item")).map((it) => {
+          const tfs = it.querySelectorAll<HTMLInputElement>(".time-field");
+          return {
+            time: `${tfs[0].value}:${tfs[1].value}`,
+            title: it.querySelector<HTMLInputElement>(".title-field")!.value,
+          };
+        });
+        modal.remove();
+      });
+    });
+
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        chapters: [
+          { time: "00:00", title: "引言" },
+          { time: "01:32", title: "大气的组成" },
+        ],
+      },
+    });
+
+    const rep1 = await xiaohongshuAdapter.fill({ work, options: chaptersOnlyOpts, doc: document });
+    expect(rep1.steps.find((s) => s.step === "chapters")?.status).toBe("success");
+    expect(addBtnClicks).toBe(1); // Reused pre-populated 00:00 row instead of clicking addBtn twice!
+    expect(savedRows).toEqual([
+      { time: "00:00", title: "引言" },
+      { time: "01:32", title: "大气的组成" },
+    ]);
+
+    // Part 2: Modal genuinely fails to open (platform toast "视频正在处理中，请稍后再试") -> NEVER clicks smart-generate-btn & reports toast + clues + timeline
+    let smartClicks = 0;
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">
+          <span class="add-chapter-title">添加章节</span>
+          <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+        </div>
+        <button type="button" class="smart-generate-btn">智能生成章节</button>
+      </div>
+    `;
+    document.querySelector(".smart-generate-btn")!.addEventListener("click", () => smartClicks++);
+    document.querySelector(".add-box")!.addEventListener("click", () => {
+      if (!document.querySelector(".d-toast")) {
+        const toast = document.createElement("div");
+        toast.className = "d-toast";
+        toast.textContent = "视频正在处理中，请稍后再试";
+        document.body.appendChild(toast);
+      }
+    });
+
+    const rep2 = await xiaohongshuAdapter.fill({ work, options: chaptersOnlyOpts, doc: document });
+    const chWarn = rep2.steps.find((s) => s.step === "chapters");
+    expect(chWarn?.status).toBe("warning");
+    expect(smartClicks).toBe(0);
+    expect(chWarn?.message).toContain("视频正在处理中，请稍后再试");
+    expect(chWarn?.message).toContain("DOM线索:");
+    expect(chWarn?.message).toContain("00:00 引言");
+    expect(chWarn?.message).toContain("01:32 大气的组成");
+  });
+
+  it("does not abort post-save modal close detection on a visible toast (e.g. '保存成功' or lingering toast) while modal closes asynchronously", async () => {
+    let savedRows: Array<{ time: string; title: string }> = [];
+
+    document.body.innerHTML = `
+      <div class="chapter-container">
+        <div class="add-box">
+          <span class="add-chapter-title">添加章节</span>
+          <span class="add-chapter-desc">清晰的视频结构能提升观看体验，有助于完播</span>
+        </div>
+        <button type="button" class="smart-generate-btn">智能生成章节</button>
+      </div>
+    `;
+
+    document.querySelector<HTMLElement>(".add-box")!.addEventListener("click", () => {
+      const modal = document.createElement("div");
+      modal.className = "d-modal creator-chapter-content";
+      modal.innerHTML = `
+        <video></video>
+        <div class="chapter-list">
+          <div class="chapter-items"></div>
+        </div>
+        <button type="button" class="d-button add-chapter-btn">添加章节</button>
+        <button type="button" class="d-button confirm-button">保存章节</button>
+      `;
+      document.body.appendChild(modal);
+
+      const itemsEl = modal.querySelector<HTMLElement>(".chapter-items")!;
+      modal.querySelector<HTMLButtonElement>(".add-chapter-btn")!.addEventListener("click", () => {
+        const item = document.createElement("div");
+        item.className = "chapter-item";
+        item.setAttribute("is-confirmed", "false");
+        item.innerHTML = `
+          <input class="time-field minutes-field" />
+          <input class="time-field" />
+          <input class="title-field" maxlength="11" />
+        `;
+        itemsEl.appendChild(item);
+      });
+
+      modal.querySelector<HTMLButtonElement>(".confirm-button")!.addEventListener("click", () => {
+        savedRows = Array.from(itemsEl.querySelectorAll<HTMLElement>(".chapter-item")).map((it) => {
+          const tfs = it.querySelectorAll<HTMLInputElement>(".time-field");
+          return {
+            time: `${tfs[0].value}:${tfs[1].value}`,
+            title: it.querySelector<HTMLInputElement>(".title-field")!.value,
+          };
+        });
+        // Immediately show a visible "保存成功" toast while the modal closes asynchronously 30ms later
+        const toast = document.createElement("div");
+        toast.className = "d-toast";
+        toast.textContent = "保存成功";
+        document.body.appendChild(toast);
+        setTimeout(() => {
+          modal.remove();
+        }, 30);
+      });
+    });
+
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        chapters: [
+          { time: "00:00", title: "引言" },
+          { time: "01:32", title: "大气的组成" },
+        ],
+      },
+    });
+
+    const report = await xiaohongshuAdapter.fill({
+      work,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillExtra: false,
+        fillSchedule: false,
+        fillChapters: true,
+      }),
+      doc: document,
+    });
+
+    const chStep = report.steps.find((s) => s.step === "chapters");
+    expect(chStep?.status).toBe("success");
+    expect(chStep?.message).toContain("已填充并保存 2 个小红书视频章节");
+    expect(savedRows).toEqual([
+      { time: "00:00", title: "引言" },
+      { time: "01:32", title: "大气的组成" },
+    ]);
+  });
 });

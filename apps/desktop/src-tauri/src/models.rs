@@ -223,7 +223,7 @@ impl Default for BilibiliConfig {
             dynamic_text: None,
             collection: None,
             allow_reprint: Some(false),
-            no_watermark: Some(true),
+            no_watermark: Some(false),
             open_subtitle: Some(false),
             enable_chapters: Some(true),
             activity_tag: None,
@@ -374,6 +374,8 @@ pub struct KuaishouConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_duet: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_chapters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<String>,
 }
 
@@ -389,6 +391,7 @@ impl Default for KuaishouConfig {
             visibility: Some("public".to_string()),
             allow_download: Some(true),
             allow_duet: Some(true),
+            enable_chapters: Some(true),
             scheduled_at: None,
         }
     }
@@ -456,10 +459,364 @@ impl WorkPublishStates {
     }
 }
 
+pub const DEFAULT_ACCOUNT_ID: &str = "acc-default";
+
+pub fn default_account_id() -> String {
+    DEFAULT_ACCOUNT_ID.to_string()
+}
+
+pub fn default_account_color() -> String {
+    "#6366F1".to_string()
+}
+
+pub fn default_enabled_platforms() -> Vec<PlatformId> {
+    PlatformId::ALL.to_vec()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeProfileMode {
+    #[default]
+    IsolatedDir,
+    ChromeProfile,
+}
+
+impl ChromeProfileMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::IsolatedDir => "isolated_dir",
+            Self::ChromeProfile => "chrome_profile",
+        }
+    }
+}
+
+impl std::str::FromStr for ChromeProfileMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "isolated_dir" | "isolateddir" => Ok(Self::IsolatedDir),
+            "chrome_profile" | "chromeprofile" => Ok(Self::ChromeProfile),
+            other => Err(format!("Unsupported chromeProfileMode: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_account_color")]
+    pub color: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    pub is_default: bool,
+    #[serde(default)]
+    pub chrome_profile_mode: ChromeProfileMode,
+    pub chrome_user_data_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chrome_profile_directory: Option<String>,
+    #[serde(default = "default_enabled_platforms")]
+    pub enabled_platforms: Vec<PlatformId>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CreateAccountRequest {
+    pub name: String,
+    pub color: Option<String>,
+    pub notes: Option<String>,
+    pub is_default: Option<bool>,
+    pub chrome_profile_mode: Option<ChromeProfileMode>,
+    pub chrome_user_data_dir: Option<String>,
+    pub chrome_profile_directory: Option<String>,
+    pub enabled_platforms: Option<Vec<PlatformId>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PatchAccountRequest {
+    pub name: Option<String>,
+    pub color: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub notes: Option<Option<String>>,
+    pub is_default: Option<bool>,
+    pub chrome_profile_mode: Option<ChromeProfileMode>,
+    pub chrome_user_data_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub chrome_profile_directory: Option<Option<String>>,
+    pub enabled_platforms: Option<Vec<PlatformId>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedChromeProfile {
+    pub profile_directory: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedExtensionSession {
+    pub client_id: String,
+    pub account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
+    pub connected_at: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LaunchAccountBrowserRequest {
+    pub urls: Option<Vec<String>>,
+    pub open_pairing: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchAccountBrowserResponse {
+    pub ok: bool,
+    pub account_id: String,
+    pub chrome_profile_mode: ChromeProfileMode,
+    pub profile_path: String,
+    pub pairing_url: String,
+    pub launched_urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_dist_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishJobMode {
+    #[default]
+    Review,
+    AutoPublish,
+}
+
+impl PublishJobMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::AutoPublish => "auto_publish",
+        }
+    }
+}
+
+impl std::str::FromStr for PublishJobMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "review" => Ok(Self::Review),
+            "auto_publish" | "autopublish" => Ok(Self::AutoPublish),
+            other => Err(format!("Unsupported publish job mode: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishDispatchMode {
+    #[default]
+    Concurrent,
+    Staggered,
+}
+
+impl PublishDispatchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Concurrent => "concurrent",
+            Self::Staggered => "staggered",
+        }
+    }
+}
+
+impl std::str::FromStr for PublishDispatchMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "concurrent" | "parallel" => Ok(Self::Concurrent),
+            "staggered" | "serial" => Ok(Self::Staggered),
+            other => Err(format!("Unsupported publish dispatch mode: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishJobStatus {
+    #[default]
+    Queued,
+    Launching,
+    Uploading,
+    WaitingParse,
+    Filling,
+    ReadyToPublish,
+    Publishing,
+    Published,
+    NeedsAttention,
+    Failed,
+    Cancelled,
+}
+
+impl PublishJobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Launching => "launching",
+            Self::Uploading => "uploading",
+            Self::WaitingParse => "waiting_parse",
+            Self::Filling => "filling",
+            Self::ReadyToPublish => "ready_to_publish",
+            Self::Publishing => "publishing",
+            Self::Published => "published",
+            Self::NeedsAttention => "needs_attention",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Launching
+                | Self::Uploading
+                | Self::WaitingParse
+                | Self::Filling
+                | Self::Publishing
+        )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadyToPublish
+                | Self::Published
+                | Self::NeedsAttention
+                | Self::Failed
+                | Self::Cancelled
+        )
+    }
+}
+
+impl std::str::FromStr for PublishJobStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "queued" => Ok(Self::Queued),
+            "launching" => Ok(Self::Launching),
+            "uploading" => Ok(Self::Uploading),
+            "waiting_parse" => Ok(Self::WaitingParse),
+            "filling" => Ok(Self::Filling),
+            "ready_to_publish" => Ok(Self::ReadyToPublish),
+            "publishing" => Ok(Self::Publishing),
+            "published" => Ok(Self::Published),
+            "needs_attention" => Ok(Self::NeedsAttention),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("Unsupported publish job status: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishJob {
+    pub id: String,
+    pub account_id: String,
+    pub work_id: String,
+    pub work_title: String,
+    pub platform: PlatformId,
+    pub mode: PublishJobMode,
+    #[serde(default)]
+    pub dispatch_mode: PublishDispatchMode,
+    pub status: PublishJobStatus,
+    pub stage_message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_report: Option<FillReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_after: Option<String>,
+    pub stagger_seconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EnqueuePublishJobsRequest {
+    pub account_id: Option<String>,
+    pub work_ids: Vec<String>,
+    pub platforms: Option<Vec<PlatformId>>,
+    pub mode: Option<PublishJobMode>,
+    pub dispatch_mode: Option<PublishDispatchMode>,
+    pub stagger_seconds: Option<u32>,
+    pub start_after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedPublishJobItem {
+    pub work_id: String,
+    pub platform: PlatformId,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueuePublishJobsResponse {
+    pub jobs: Vec<PublishJob>,
+    pub skipped: Vec<SkippedPublishJobItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JobProgressUpdate {
+    pub job_id: String,
+    pub status: PublishJobStatus,
+    pub stage_message: Option<String>,
+    pub attention_reason: Option<String>,
+    pub error_message: Option<String>,
+    pub tab_id: Option<i64>,
+    pub published_url: Option<String>,
+    pub fill_report: Option<FillReport>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClearFinishedJobsRequest {
+    pub account_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Work {
     pub id: String,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub external_id: Option<String>,
     pub status: WorkStatus,
     pub common: WorkCommon,
@@ -530,6 +887,7 @@ where
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CreateWorkRequest {
+    pub account_id: Option<String>,
     pub external_id: Option<String>,
     pub status: Option<WorkStatus>,
     pub common: Value,
@@ -541,6 +899,7 @@ pub struct CreateWorkRequest {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PatchWorkRequest {
+    pub account_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub external_id: Option<Option<String>>,
     pub status: Option<WorkStatus>,
@@ -588,6 +947,8 @@ fn default_empty_object() -> Value {
 #[serde(rename_all = "camelCase")]
 pub struct TemplatePreset {
     pub id: String,
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -603,6 +964,7 @@ pub struct TemplatePreset {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CreateTemplateRequest {
+    pub account_id: Option<String>,
     pub name: String,
     pub description: Option<String>,
     pub tags: Vec<String>,
@@ -862,12 +1224,20 @@ impl Default for MediaLibrarySettings {
     }
 }
 
+pub fn default_stagger_seconds_value() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PublishingDefaultsSettings {
     pub tag_placement: TagPlacement,
     pub default_is_original: bool,
     pub auto_open_pending_in_background: bool,
+    #[serde(default)]
+    pub default_dispatch_mode: PublishDispatchMode,
+    #[serde(default = "default_stagger_seconds_value")]
+    pub default_stagger_seconds: u32,
 }
 
 impl Default for PublishingDefaultsSettings {
@@ -876,6 +1246,8 @@ impl Default for PublishingDefaultsSettings {
             tag_placement: TagPlacement::AppendNewline,
             default_is_original: true,
             auto_open_pending_in_background: false,
+            default_dispatch_mode: PublishDispatchMode::Concurrent,
+            default_stagger_seconds: default_stagger_seconds_value(),
         }
     }
 }
@@ -1171,6 +1543,7 @@ mod tests {
     fn test_work_recompute_status_matches_shared() {
         let mut work = Work {
             id: "w1".into(),
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
             external_id: None,
             status: WorkStatus::Draft,
             common: WorkCommon::default(),
@@ -1192,5 +1565,18 @@ mod tests {
         }
         work.recompute_status();
         assert_eq!(work.status, WorkStatus::Published);
+    }
+
+    #[test]
+    fn test_bilibili_config_defaults_no_watermark_false() {
+        let default_cfg = BilibiliConfig::default();
+        assert_eq!(default_cfg.no_watermark, Some(false));
+
+        let deserialized: BilibiliConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(deserialized.no_watermark, Some(false));
+
+        let explicit_true: BilibiliConfig =
+            serde_json::from_str(r#"{"noWatermark": true}"#).unwrap();
+        assert_eq!(explicit_true.no_watermark, Some(true));
     }
 }

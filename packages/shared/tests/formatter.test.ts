@@ -176,14 +176,27 @@ describe("formatter", () => {
     expect(channels.extra.originalCategory).toBe("科技数码");
   });
 
-  it("falls back gracefully when preferred cover is missing", () => {
+  it("falls back gracefully when preferred cover is missing and caps kuaishou tags at 4", () => {
     const work = makeSampleWork();
     work.common.covers = { landscapePath: "/tmp/only-landscape.jpg" };
     const ks = resolvePlatformPayload(work, "kuaishou");
 
     expect(ks.coverKind).toBe("landscape");
     expect(ks.coverPath).toBe("/tmp/only-landscape.jpg");
+    expect(ks.tags).toHaveLength(4);
     expect(ks.adjustments.some((a) => a.includes("回退"))).toBe(true);
+    expect(ks.adjustments.some((a) => a.includes("上限 4 个"))).toBe(true);
+  });
+
+  it("defaults bilibili noWatermark to false when omitted and preserves explicit true", () => {
+    const work = makeSampleWork();
+    delete work.platforms.bilibili.noWatermark;
+    const defaultBili = resolvePlatformPayload(work, "bilibili");
+    expect(defaultBili.extra.noWatermark).toBe(false);
+
+    work.platforms.bilibili.noWatermark = true;
+    const explicitTrue = resolvePlatformPayload(work, "bilibili");
+    expect(explicitTrue.extra.noWatermark).toBe(true);
   });
 
   it("populates xiaohongshu chapters when enableChapters !== false and clears when false", () => {

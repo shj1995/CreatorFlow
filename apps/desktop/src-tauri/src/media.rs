@@ -17,23 +17,77 @@ use crate::error::{AppError, AppResult};
 use crate::models::{ExtractFrameResponse, ProbeVideoResponse, Work};
 
 pub fn find_binary(name: &str) -> Option<PathBuf> {
+    // On Windows executables carry `.exe` (`ffmpeg.exe`, `creatorflow-mcp.exe`)
+    let file_names: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
+        vec![format!("{name}.exe"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    // Next to our own executable (bundled tools / sibling binaries)
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        search_dirs.push(exe_dir);
+    }
+    if cfg!(windows) {
+        // Common ffmpeg install locations: winget, Chocolatey, Scoop, manual unzip
+        if let Some(local) = dirs::data_local_dir() {
+            search_dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            search_dirs.push(home.join("scoop").join("shims"));
+        }
+        search_dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        search_dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+        search_dirs.push(PathBuf::from(r"C:\Program Files\ffmpeg\bin"));
+    } else {
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            search_dirs.push(PathBuf::from(extra));
+        }
+    }
+
+    for dir in search_dirs {
+        for file_name in &file_names {
+            let candidate = dir.join(file_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
 
-    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        let candidate = Path::new(extra).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    None
+}
+
+/// Creates a command for a console tool (ffmpeg, ffprobe, cmd) that never flashes a console
+/// window on Windows when spawned from the GUI app.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Strips the Windows verbatim prefix (`\\?\C:\...`) that `canonicalize` adds, so paths
+/// shown in the UI or passed to Explorer look normal. No-op on other platforms.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest.to_string());
         }
     }
-
-    None
+    path
 }
 
 pub fn guess_mime_type(path: &Path) -> &'static str {
@@ -279,16 +333,14 @@ pub async fn reveal_in_finder(path_str: &str) -> AppResult<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let status = Command::new("explorer")
-            .arg(format!("/select,{}", canonical.display()))
+        // explorer.exe exits with code 1 even on success, so only spawn failures are errors.
+        // It also cannot parse `\\?\` verbatim paths from `canonicalize`.
+        let plain = strip_verbatim_prefix(canonical.clone());
+        Command::new("explorer")
+            .arg(format!("/select,{}", plain.display()))
             .status()
             .await
             .map_err(|e| AppError::Internal(format!("Failed to launch Explorer: {e}")))?;
-        if !status.success() {
-            return Err(AppError::Internal(format!(
-                "Explorer exited with status: {status}"
-            )));
-        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -310,7 +362,7 @@ pub async fn reveal_in_finder(path_str: &str) -> AppResult<String> {
         }
     }
 
-    Ok(canonical.to_string_lossy().to_string())
+    Ok(strip_verbatim_prefix(canonical).to_string_lossy().to_string())
 }
 
 fn parse_fps(raw: Option<&str>) -> f64 {
@@ -383,7 +435,7 @@ pub async fn probe_video(
         return Err(AppError::BadRequest("Path is not a file".to_string()));
     }
 
-    let output = Command::new(bin)
+    let output = background_command(bin)
         .args([
             "-v",
             "quiet",
@@ -520,7 +572,7 @@ pub async fn extract_frame(
     };
 
     let ts_arg = format!("{timestamp_secs:.3}");
-    let mut cmd = Command::new(bin);
+    let mut cmd = background_command(bin);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &ts_arg, "-i"])
         .arg(&canonical)
         .args(["-frames:v", "1"]);

@@ -77,7 +77,7 @@ describe("platform-rules", () => {
     expect(PLATFORM_RULES.channels.limits.shortTitleMax).toBe(16);
     expect(PLATFORM_RULES.channels.features.supportsDualCover).toBe(true);
     expect(PLATFORM_RULES.kuaishou.limits.descriptionMax).toBe(500);
-    expect(PLATFORM_RULES.kuaishou.limits.maxTags).toBe(5);
+    expect(PLATFORM_RULES.kuaishou.limits.maxTags).toBe(4);
 
     expect(BILIBILI_CATEGORIES["科技"]).toContain("软件应用");
     expect(KUAISHOU_CATEGORIES["科技数码"]).toContain("软件教程");
@@ -88,6 +88,7 @@ describe("platform-rules", () => {
     const platforms = createDefaultWorkPlatforms();
     expect(platforms.xiaohongshu.enableChapters).toBe(true);
     expect(platforms.bilibili.enableChapters).toBe(true);
+    expect(platforms.bilibili.noWatermark).toBe(false);
     expect(platforms.douyin.enableChapters).toBe(true);
 
     expect(DEFAULT_FILL_OPTIONS.tagPlacement).toBe("append_newline");
@@ -108,6 +109,8 @@ describe("platform-rules", () => {
       tagPlacement: "append_newline",
       defaultIsOriginal: true,
       autoOpenPendingInBackground: false,
+      defaultDispatchMode: "concurrent",
+      defaultStaggerSeconds: 30,
     });
 
     const mcp = createDefaultMcpSettings();

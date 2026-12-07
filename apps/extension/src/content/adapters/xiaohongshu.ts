@@ -10,10 +10,12 @@ import {
   type PlatformAdapter,
 } from "@creatorflow/shared";
 import {
+  collectDomClues,
   humanDelay,
   inputSequentialTags,
   isDomEngineFastMode,
   isElementVisible,
+  isForbiddenPublishText,
   normalizeText,
   queryAllDeep,
   queryDeep,
@@ -235,12 +237,436 @@ function pickFreeSecond(occupied: number[], preferred: number, maxSec: number): 
   return null;
 }
 
+const SMART_GENERATE_TEXT_RE = /(智能生成|AI生成|自动生成)/i;
+const CHAPTER_PROCESSING_TOAST_RE = /(处理中|转码中|解析中|加载中|稍后|尚未完成)/;
+
+function isSmartGenerateElement(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.closest('.smart-generate-btn, [class*="smart-generate"], [class*="ai-generate"]')) {
+    return true;
+  }
+  const txt = normalizeText(el.textContent);
+  if (!txt) return false;
+  if (
+    (el.tagName === "BUTTON" || el.getAttribute("role") === "button") &&
+    SMART_GENERATE_TEXT_RE.test(txt)
+  ) {
+    return true;
+  }
+  if (SMART_GENERATE_TEXT_RE.test(txt) && !txt.includes("添加章节")) {
+    return true;
+  }
+  return false;
+}
+
+function isDisabledChapterControl(el: HTMLElement | null): boolean {
+  if (!el) return true;
+  if ((el as HTMLButtonElement).disabled) return true;
+  if (el.getAttribute("aria-disabled") === "true") return true;
+  const cls = typeof el.className === "string" ? el.className : "";
+  return /(^|\s|[-_])(is-disabled|disabled|btn-disabled)(\s|[-_]|$)/i.test(cls);
+}
+
+function dispatchRealClick(el: HTMLElement): void {
+  try {
+    el.scrollIntoView?.({ block: "center", behavior: "instant" as ScrollBehavior });
+  } catch {
+    // ignore in jsdom
+  }
+  const view = el.ownerDocument?.defaultView ?? undefined;
+  const makeMouse = (type: string) =>
+    new MouseEvent(type, { bubbles: true, cancelable: true, view });
+  const makePointer = (type: string) => {
+    try {
+      if (typeof PointerEvent !== "undefined") {
+        return new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: "mouse",
+        });
+      }
+    } catch {
+      // fallback to MouseEvent
+    }
+    return makeMouse(type);
+  };
+  try {
+    el.dispatchEvent(makePointer("pointerdown"));
+    el.dispatchEvent(makeMouse("mousedown"));
+    el.dispatchEvent(makePointer("pointerup"));
+    el.dispatchEvent(makeMouse("mouseup"));
+  } catch {
+    // ignore
+  }
+  el.click();
+}
+
+function readVisibleToast(doc: Document): string {
+  const toastEl = queryAllDeep<HTMLElement>(
+    '.d-toast, .d-message, .el-message, .d-notification, [role="alert"]',
+    doc,
+  ).find((el) => {
+    if (!isElementVisible(el)) return false;
+    const txt = normalizeText(el.textContent);
+    return Boolean(txt) && txt.length <= 120;
+  });
+  return toastEl ? normalizeText(toastEl.textContent) : "";
+}
+
 /**
- * Dedicated handler for Xiaohongshu's live `.chapter-container .add-box` -> `.creator-chapter-content`
- * modal editor (with xgplayer `<video>`, `VideoTimeline`, `.add-chapter-btn`, `.chapter-item` split
- * HH:MM:SS / MM:SS + 11-char `.title-field` + 100-char `.description-field`, `.summary-textarea`,
- * and `.confirm-button` "保存章节").
- * Returns `null` when `.chapter-container .add-box` is absent so caller can fall back cleanly to `fillChaptersSection`.
+ * Checks whether a mounted modal is open (not detached, hidden, `display: none`, or
+ * `visibility: hidden`). Unlike `isElementVisible`, this intentionally tolerates `opacity: 0`
+ * because Chrome pauses `requestAnimationFrame` in background/occluded tabs, which can keep
+ * Vue 3 `<Transition>` enter-from modals at `opacity: 0` even after the dialog is mounted and interactive.
+ */
+function isModalNotDisplayHidden(el: Element): boolean {
+  if (!el || !el.isConnected) return false;
+  const ownerDoc = el.ownerDocument ?? document;
+  const win = ownerDoc.defaultView ?? (typeof window !== "undefined" ? window : undefined);
+  let cur: Element | null = el;
+  while (cur) {
+    const htmlEl = cur as HTMLElement;
+    if (htmlEl.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+    const inline = htmlEl.style;
+    if (inline && (inline.display === "none" || inline.visibility === "hidden")) {
+      return false;
+    }
+    if (win?.getComputedStyle) {
+      try {
+        const cs = win.getComputedStyle(cur);
+        if (cs.display === "none" || cs.visibility === "hidden") {
+          return false;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+function isXiaohongshuChapterModalBody(el: HTMLElement): boolean {
+  const cls = typeof el.className === "string" ? el.className : "";
+  if (cls.includes("creator-chapter-content")) return true;
+  const hasAddBtn = Boolean(el.querySelector('.add-chapter-btn, [class*="add-chapter-btn"]'));
+  const hasXhsSpecificControls = Boolean(
+    el.querySelector(
+      ".confirm-button, .chapter-list, .summary-textarea, .time-field, .title-field, video",
+    ),
+  );
+  return hasAddBtn && hasXhsSpecificControls;
+}
+
+function queryXiaohongshuChapterModals(doc: Document): HTMLElement[] {
+  const results: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+
+  for (const el of queryAllDeep<HTMLElement>(".creator-chapter-content", doc)) {
+    if (!seen.has(el)) {
+      seen.add(el);
+      results.push(el);
+    }
+  }
+
+  for (const el of queryAllDeep<HTMLElement>(
+    '[class*="creator-chapter"], [class*="chapter-modal"], [class*="chapter-drawer"], .d-modal, .d-drawer, [role="dialog"], [aria-modal="true"]',
+    doc,
+  )) {
+    if (seen.has(el)) continue;
+    if (results.some((existing) => el.contains(existing) || existing.contains(el))) {
+      continue;
+    }
+    if (isXiaohongshuChapterModalBody(el)) {
+      seen.add(el);
+      results.push(el);
+    }
+  }
+
+  return results;
+}
+
+async function waitForXiaohongshuChapterModal(
+  doc: Document,
+  preExistingOpen: Set<HTMLElement>,
+  timeoutMs: number,
+  fast: boolean,
+): Promise<HTMLElement | null> {
+  const findVisible = (): HTMLElement | null => {
+    const candidates = queryXiaohongshuChapterModals(doc);
+    const newlyVisible = candidates.find(
+      (el) => !preExistingOpen.has(el) && isElementVisible(el),
+    );
+    if (newlyVisible) return newlyVisible;
+    return candidates.find((el) => isElementVisible(el)) ?? null;
+  };
+
+  const findTransitionMounted = (): HTMLElement | null => {
+    const candidates = queryXiaohongshuChapterModals(doc);
+    return (
+      candidates.find((el) => !preExistingOpen.has(el) && isModalNotDisplayHidden(el)) ?? null
+    );
+  };
+
+  const immediate = findVisible();
+  if (immediate) return immediate;
+
+  const deadline = Date.now() + timeoutMs;
+  const pollMs = fast ? 15 : 80;
+  const opacityGraceMs = fast ? 30 : 400;
+  let mountedSince: number | null = null;
+
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    const vis = findVisible();
+    if (vis) return vis;
+
+    const mounted = findTransitionMounted();
+    if (mounted) {
+      if (mountedSince === null) {
+        mountedSince = Date.now();
+      }
+      if (doc.hidden || Date.now() - mountedSince >= opacityGraceMs) {
+        return mounted;
+      }
+    } else {
+      mountedSince = null;
+    }
+  }
+
+  return findVisible() ?? findTransitionMounted();
+}
+
+interface ChapterEntryTarget {
+  el: HTMLElement;
+  label: string;
+}
+
+interface XiaohongshuChapterEntryInfo {
+  container: HTMLElement;
+  targets: ChapterEntryTarget[];
+}
+
+function describeChapterTarget(el: HTMLElement): string {
+  const tag = el.tagName.toLowerCase();
+  const cls =
+    typeof el.className === "string" && el.className.trim()
+      ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
+      : "";
+  return `${tag}${cls}`;
+}
+
+/**
+ * Locates Xiaohongshu's live chapter entry card and returns ordered, safe click targets
+ * supporting BOTH the classic `.chapter-container .add-box` layout AND the redesigned layout
+ * containing `button.smart-generate-btn("智能生成章节")` alongside `span.add-chapter-title("添加章节")`
+ * and `span.add-chapter-desc(...)`. Strictly excludes `smart-generate-btn` / AI generation controls.
+ */
+function findXiaohongshuChapterEntry(doc: Document): XiaohongshuChapterEntryInfo | null {
+  const titleSpan =
+    queryAllDeep<HTMLElement>('.add-chapter-title, [class*="add-chapter-title"]', doc).find(
+      (el) => isElementVisible(el) && !isSmartGenerateElement(el),
+    ) ?? null;
+
+  const addBox =
+    queryAllDeep<HTMLElement>(
+      '.chapter-container .add-box, [class*="chapter"] .add-box, .add-box',
+      doc,
+    ).find(
+      (el) =>
+        isElementVisible(el) &&
+        !isSmartGenerateElement(el) &&
+        (Boolean(el.closest('[class*="chapter"]')) ||
+          Boolean(el.querySelector('.add-chapter-title, [class*="chapter"]')) ||
+          normalizeText(el.textContent).includes("添加章节")),
+    ) ?? null;
+
+  const smartBtn =
+    queryAllDeep<HTMLElement>('.smart-generate-btn, [class*="smart-generate"]', doc).find((el) =>
+      isElementVisible(el),
+    ) ?? null;
+
+  const findEnclosingContainer = (anchor: HTMLElement | null): HTMLElement | null => {
+    if (!anchor) return null;
+    const explicit = anchor.closest<HTMLElement>(".chapter-container");
+    if (explicit) return explicit;
+    let cur: HTMLElement | null = anchor.parentElement;
+    while (cur && cur !== doc.body && cur !== doc.documentElement) {
+      const cls = typeof cur.className === "string" ? cur.className : "";
+      if (/chapter/i.test(cls) && !/add-chapter-(title|desc)/i.test(cls)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return anchor.parentElement ?? anchor;
+  };
+
+  const container =
+    findEnclosingContainer(titleSpan) ??
+    findEnclosingContainer(addBox) ??
+    findEnclosingContainer(smartBtn) ??
+    queryAllDeep<HTMLElement>(".chapter-container", doc).find((el) => isElementVisible(el)) ??
+    null;
+
+  if (!container) {
+    return null;
+  }
+
+  // Only claim live Xiaohongshu chapter cards (leave legacy `.video-chapter-section` / generic rows to `fillChaptersSection`)
+  const hasLiveSignal = Boolean(
+    titleSpan ||
+      addBox ||
+      smartBtn ||
+      container.classList.contains("chapter-container") ||
+      container.querySelector('.add-chapter-desc, [class*="add-chapter-desc"]'),
+  );
+  if (!hasLiveSignal) {
+    return null;
+  }
+
+  const targets: ChapterEntryTarget[] = [];
+  const deferredTargets: ChapterEntryTarget[] = [];
+  const seen = new Set<HTMLElement>();
+
+  const pushTarget = (
+    el: HTMLElement | null,
+    label?: string,
+    deferred = false,
+  ): void => {
+    if (!el || seen.has(el) || !isElementVisible(el)) return;
+    if (el === doc.body || el === doc.documentElement) return;
+    if (isSmartGenerateElement(el)) return;
+    seen.add(el);
+    const entry = { el, label: label ?? describeChapterTarget(el) };
+    if (deferred) {
+      deferredTargets.push(entry);
+    } else {
+      targets.push(entry);
+    }
+  };
+
+  const containsSmartBtn = (el: HTMLElement): boolean =>
+    Boolean(el.querySelector('.smart-generate-btn, [class*="smart-generate"], [class*="ai-generate"]'));
+
+  if (titleSpan) {
+    // 1. If `span.add-chapter-title` is nested inside an explicit button / [role="button"] / link (not smart-generate), click it first
+    const interactiveAncestor = titleSpan.closest<HTMLElement>('button, [role="button"], a');
+    if (
+      interactiveAncestor &&
+      container.contains(interactiveAncestor) &&
+      !isSmartGenerateElement(interactiveAncestor) &&
+      !containsSmartBtn(interactiveAncestor)
+    ) {
+      pushTarget(interactiveAncestor);
+    }
+
+    // 2. Click `span.add-chapter-title` itself: bubbles up to inner card/wrapper AND `.add-box` without ever hitting sibling `smart-generate-btn`
+    pushTarget(titleSpan, "span.add-chapter-title");
+
+    // 3. Collect safe clickable card/wrapper ancestors (in case an ancestor uses Vue `@click.self`)
+    let cur: HTMLElement | null = titleSpan.parentElement;
+    for (let depth = 0; depth < 3 && cur && cur !== doc.body && cur !== doc.documentElement; depth++) {
+      if (cur === container && cur !== addBox) break;
+      if (!isSmartGenerateElement(cur)) {
+        pushTarget(cur, undefined, containsSmartBtn(cur));
+      }
+      if (cur === addBox) break;
+      cur = cur.parentElement;
+    }
+  }
+
+  // 4. Classic `.chapter-container .add-box` (primary when `span.add-chapter-title` is absent, or retry when sibling)
+  if (addBox) {
+    pushTarget(addBox, ".chapter-container .add-box", Boolean(titleSpan && containsSmartBtn(addBox)));
+  }
+
+  // 5. Any other safe manual add/edit trigger inside `container` (strictly excluding `smart-generate-btn`)
+  const manualActionTexts = [
+    "添加章节",
+    "手动添加章节",
+    "手动添加",
+    "编辑章节",
+    "修改章节",
+    "管理章节",
+    "去添加",
+  ];
+  const containerButtons = queryAllDeep<HTMLElement>(
+    'button, [role="button"], .d-button, a, div[class*="add"], div[class*="entry"], div[class*="card"], span[class*="btn"]',
+    container,
+  );
+  for (const btn of containerButtons) {
+    if (seen.has(btn) || !isElementVisible(btn) || isSmartGenerateElement(btn)) continue;
+    const txt = normalizeText(btn.textContent);
+    if (!txt || txt.length > 36 || SMART_GENERATE_TEXT_RE.test(txt)) continue;
+    if (manualActionTexts.some((kw) => txt === kw || (txt.includes(kw) && txt.length <= kw.length + 12))) {
+      pushTarget(btn);
+    }
+  }
+
+  for (const d of deferredTargets) {
+    targets.push(d);
+  }
+
+  return { container, targets };
+}
+
+function findModalAddChapterBtn(modal: HTMLElement): HTMLButtonElement | null {
+  const direct = queryDeep<HTMLButtonElement>(".add-chapter-btn", modal);
+  if (direct && !isSmartGenerateElement(direct)) return direct;
+
+  const fallback = queryAllDeep<HTMLElement>(
+    'button, [role="button"], .d-button',
+    modal,
+  ).find((el) => {
+    if (isSmartGenerateElement(el)) return false;
+    const txt = normalizeText(el.textContent);
+    return (
+      txt === "添加章节" ||
+      txt === "+ 添加章节" ||
+      txt === "新增章节" ||
+      txt === "+ 添加"
+    );
+  });
+  return (fallback as HTMLButtonElement | undefined) ?? null;
+}
+
+function findModalConfirmBtn(modal: HTMLElement): HTMLButtonElement | null {
+  const direct = queryDeep<HTMLButtonElement>(".confirm-button", modal);
+  if (direct) return direct;
+
+  const candidates = ["保存章节", "保存", "确定", "确认"];
+  const buttons = queryAllDeep<HTMLElement>('button, [role="button"], .d-button', modal);
+  for (const label of candidates) {
+    const found = buttons.find((el) => {
+      const txt = normalizeText(el.textContent);
+      return txt === label && !isForbiddenPublishText(txt) && !/取消|关闭/.test(txt);
+    });
+    if (found) return found as HTMLButtonElement;
+  }
+  return null;
+}
+
+function hasGenericChapterInputsInDoc(doc: Document, container: HTMLElement): boolean {
+  const inputs = queryAllDeep<HTMLInputElement>(
+    'input[data-field="time"], input[placeholder*="00:00"], input[placeholder*="章节名称"], input[placeholder*="章节标题"]',
+    doc,
+  ).filter((el) => isElementVisible(el));
+  if (inputs.length >= 2) return true;
+  const inContainer = queryAllDeep<HTMLInputElement>(
+    'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"])',
+    container,
+  ).filter((el) => isElementVisible(el));
+  return inContainer.length >= 2;
+}
+
+/**
+ * Dedicated handler for Xiaohongshu's live chapter entry (`.chapter-container .add-box` and/or
+ * `span.add-chapter-title("添加章节")` alongside `button.smart-generate-btn("智能生成章节")`) ->
+ * `.creator-chapter-content` modal editor (with xgplayer `<video>`, `VideoTimeline`, `.add-chapter-btn`,
+ * `.chapter-item` split HH:MM:SS / MM:SS + 11-char `.title-field` + 100-char `.description-field`,
+ * `.summary-textarea`, and `.confirm-button` "保存章节").
+ * Returns `null` when Xiaohongshu's live chapter card is absent so caller can fall back cleanly to `fillChaptersSection`.
  */
 async function fillXiaohongshuChaptersModal(opts: {
   doc: Document;
@@ -249,21 +675,104 @@ async function fillXiaohongshuChaptersModal(opts: {
   description: string;
 }): Promise<StepCallbackReturn | null> {
   const { doc, chapters, chaptersText, description } = opts;
-  const entryBox = queryDeep<HTMLElement>(".chapter-container .add-box", doc);
-  if (!entryBox || !isElementVisible(entryBox)) {
-    return null;
+  const fast = isDomEngineFastMode();
+
+  let modal: HTMLElement | null =
+    queryXiaohongshuChapterModals(doc).find((el) => isElementVisible(el)) ?? null;
+
+  if (!modal) {
+    const entry = findXiaohongshuChapterEntry(doc);
+    if (!entry) {
+      return null;
+    }
+
+    if (entry.targets.length === 0) {
+      const clues = collectDomClues(entry.container, {
+        selectors: ["input", "textarea", "button", ".d-button", '[class*="chapter"]', ".add-box"],
+        maxItems: 6,
+      });
+      return {
+        status: "warning",
+        message: `检测到小红书章节区域但未找到可点击的「添加章节」入口${clues ? ` [DOM线索: ${clues}]` : ""}。可手动复制：\n${chaptersText}`,
+        selectorUsed: describeChapterTarget(entry.container),
+      };
+    }
+
+    const triedLabels: string[] = [];
+    let openToast = "";
+    let sawDisabled = false;
+    const maxAttempts = Math.min(3, entry.targets.length);
+    const attemptTimeouts = fast ? [120, 100, 80] : [2500, 2000, 1500];
+    const preExistingOpen = new Set(
+      queryXiaohongshuChapterModals(doc).filter((el) => isModalNotDisplayHidden(el)),
+    );
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const target = entry.targets[attempt];
+      if (
+        isDisabledChapterControl(target.el) ||
+        Boolean(target.el.closest('button[disabled], [aria-disabled="true"]'))
+      ) {
+        sawDisabled = true;
+        continue;
+      }
+
+      triedLabels.push(target.label);
+      dispatchRealClick(target.el);
+      modal = await waitForXiaohongshuChapterModal(
+        doc,
+        preExistingOpen,
+        attemptTimeouts[attempt] ?? (fast ? 80 : 1500),
+        fast,
+      );
+      if (modal) break;
+
+      const toast = readVisibleToast(doc);
+      if (toast) {
+        openToast = toast;
+        if (CHAPTER_PROCESSING_TOAST_RE.test(toast)) {
+          await sleep(fast ? 30 : 1200);
+          dispatchRealClick(target.el);
+          modal = await waitForXiaohongshuChapterModal(
+            doc,
+            preExistingOpen,
+            fast ? 100 : 2000,
+            fast,
+          );
+          if (modal) break;
+          openToast = readVisibleToast(doc) || openToast;
+        }
+      }
+
+      // If clicking revealed generic/inline chapter inputs (not XHS modal), let generic fallback fill them
+      if (hasGenericChapterInputsInDoc(doc, entry.container)) {
+        return null;
+      }
+    }
+
+    if (!modal) {
+      if (hasGenericChapterInputsInDoc(doc, entry.container)) {
+        return null;
+      }
+      const clues = collectDomClues(entry.container, {
+        selectors: ["input", "textarea", "button", ".d-button", ".d-switch", '[class*="chapter"]', ".add-box"],
+        maxItems: 6,
+      });
+      const toastNote = openToast ? `（平台提示：${openToast}）` : "";
+      const disabledNote =
+        sawDisabled && triedLabels.length === 0 ? "（入口当前处于禁用状态，请等待视频解析完成）" : "";
+      const triedNote = triedLabels.length > 0 ? ` [已尝试点击: ${triedLabels.join(" -> ")}]` : "";
+      return {
+        status: "warning",
+        message: `已点击小红书「添加章节」入口但未弹出章节编辑弹窗${toastNote}${disabledNote}${triedNote}${clues ? ` [DOM线索: ${clues}]` : ""}。可手动复制：\n${chaptersText}`,
+        selectorUsed: triedLabels[0] ?? describeChapterTarget(entry.container),
+      };
+    }
   }
 
-  const fast = isDomEngineFastMode();
-  entryBox.click();
-  const modal = await waitForElement<HTMLElement>(".creator-chapter-content", {
-    root: doc,
-    timeoutMs: fast ? 200 : 1500,
-    visibleOnly: true,
-  });
-  if (!modal) {
-    return null;
-  }
+  const modalSelectorUsed = modal.classList.contains("creator-chapter-content")
+    ? ".creator-chapter-content"
+    : describeChapterTarget(modal);
 
   const videoEl = queryDeep<HTMLVideoElement>("video", modal);
   if (videoEl) {
@@ -293,7 +802,7 @@ async function fillXiaohongshuChaptersModal(opts: {
 
   // Clear previously added chapters if clear-btn is enabled so re-running is idempotent
   const clearBtn = queryDeep<HTMLButtonElement>(".chapter-list .clear-btn", modal);
-  if (clearBtn && !clearBtn.disabled && !clearBtn.className.includes("disabled")) {
+  if (clearBtn && !isDisabledChapterControl(clearBtn)) {
     clearBtn.click();
     await sleep(fast ? 15 : 220);
   }
@@ -344,14 +853,6 @@ async function fillXiaohongshuChaptersModal(opts: {
     });
   }
 
-  const readVisibleToast = (): string => {
-    const toastEl = queryAllDeep<HTMLElement>(
-      ".d-toast, .d-message, .el-message, .d-notification",
-      doc,
-    ).find((el) => isElementVisible(el) && normalizeText(el.textContent));
-    return toastEl ? normalizeText(toastEl.textContent) : "";
-  };
-
   let filledCount = 0;
   let truncatedCount = 0;
   let stopToast = "";
@@ -360,68 +861,108 @@ async function fillXiaohongshuChaptersModal(opts: {
   for (let i = 0; i < dedupedChapters.length; i++) {
     const { ch, targetSecs, hh, mm60, mm, ss } = dedupedChapters[i];
 
-    const addBtn = queryDeep<HTMLButtonElement>(".add-chapter-btn", modal);
-    if (!addBtn || addBtn.disabled || addBtn.className.includes("disabled")) {
-      if (filledCount > 0) {
-        hitPlatformLimit = true;
+    // Reuse a pre-populated empty chapter row at the exact matching timestamp if the modal created one (e.g. default 00:00)
+    const existingItems = Array.from(modal.querySelectorAll<HTMLElement>(".chapter-item"));
+    const existingItemSet = new Set(existingItems);
+    const reusableEmptyRow = existingItems.find((it) => {
+      const existingTitle = it.querySelector<HTMLInputElement>(".title-field")?.value.trim() ?? "";
+      if (existingTitle) return false;
+      const tfs = it.querySelectorAll<HTMLInputElement>(".time-field");
+      let rowSec: number | null = null;
+      if (tfs.length >= 3) {
+        const h = parseInt(tfs[0].value || "0", 10);
+        const m = parseInt(tfs[1].value || "0", 10);
+        const s = parseInt(tfs[2].value || "0", 10);
+        if (!Number.isNaN(h) && !Number.isNaN(m) && !Number.isNaN(s)) {
+          rowSec = h * 3600 + m * 60 + s;
+        }
+      } else if (tfs.length >= 2) {
+        const m = parseInt(tfs[0].value || "0", 10);
+        const s = parseInt(tfs[1].value || "0", 10);
+        if (!Number.isNaN(m) && !Number.isNaN(s)) {
+          rowSec = m * 60 + s;
+        }
       }
-      break;
-    }
+      return rowSec !== null && Math.abs(rowSec - targetSecs) < 1;
+    });
 
-    if (videoEl) {
-      await seekXiaohongshuVideo(videoEl, targetSecs, fast);
-    }
-
-    const beforeCount = modal.querySelectorAll(".chapter-item").length;
-    addBtn.click();
-    await sleep(fast ? 20 : 140);
-
-    let items = Array.from(modal.querySelectorAll<HTMLElement>(".chapter-item"));
+    let items = existingItems;
     let usedFallbackSec = false;
 
-    // Self-healing retry if Xiaohongshu rejected due to stale seek / duplicate / 3s-proximity toast
-    if (items.length <= beforeCount) {
-      const toast = readVisibleToast();
-      const isTimeConflictErr = /相同|重复|已存在|3秒|5秒|最后/.test(toast);
-
-      if (videoEl && (isTimeConflictErr || !toast)) {
-        const occupied = readOccupiedChapterSeconds(modal);
-        // If video already sat at targetSecs yet platform still rejected it, mark currentTime as occupied so retry picks a distinct free slot
-        if (Math.abs((videoEl.currentTime || 0) - targetSecs) < 1.0) {
-          occupied.push(Math.round(videoEl.currentTime || targetSecs));
-        }
-        const safeMax =
-          maxVideoSec === Number.MAX_SAFE_INTEGER ? Math.max(targetSecs + 60, 300) : maxVideoSec;
-        const fallbackSec = pickFreeSecond(occupied, targetSecs, safeMax);
-        if (fallbackSec !== null) {
-          await seekXiaohongshuVideo(videoEl, fallbackSec, fast);
-          const retryBtn = queryDeep<HTMLButtonElement>(".add-chapter-btn", modal);
-          if (retryBtn && !retryBtn.disabled && !retryBtn.className.includes("disabled")) {
-            retryBtn.click();
-            await sleep(fast ? 20 : 160);
-            items = Array.from(modal.querySelectorAll<HTMLElement>(".chapter-item"));
-            usedFallbackSec = items.length > beforeCount;
-          }
-        }
-      }
-
-      if (items.length <= beforeCount) {
-        const latestToast = readVisibleToast() || toast;
-        if (latestToast) {
-          stopToast = latestToast;
-        }
-        if (/上限|最多/.test(latestToast)) {
+    if (!reusableEmptyRow) {
+      const addBtn = findModalAddChapterBtn(modal);
+      if (!addBtn || isDisabledChapterControl(addBtn)) {
+        if (filledCount > 0) {
           hitPlatformLimit = true;
-          break;
-        }
-        if (isTimeConflictErr) {
-          continue;
         }
         break;
       }
+
+      if (videoEl) {
+        await seekXiaohongshuVideo(videoEl, targetSecs, fast);
+      }
+
+      const beforeCount = existingItems.length;
+      addBtn.click();
+      await sleep(fast ? 20 : 140);
+
+      items = Array.from(modal.querySelectorAll<HTMLElement>(".chapter-item"));
+
+      // Self-healing retry if Xiaohongshu rejected due to stale seek / duplicate / 3s-proximity toast
+      if (items.length <= beforeCount) {
+        const toast = readVisibleToast(doc);
+        const isTimeConflictErr = /相同|重复|已存在|3秒|5秒|最后/.test(toast);
+
+        if (videoEl && (isTimeConflictErr || !toast)) {
+          const occupied = readOccupiedChapterSeconds(modal);
+          // If video already sat at targetSecs yet platform still rejected it, mark currentTime as occupied so retry picks a distinct free slot
+          if (Math.abs((videoEl.currentTime || 0) - targetSecs) < 1.0) {
+            occupied.push(Math.round(videoEl.currentTime || targetSecs));
+          }
+          const safeMax =
+            maxVideoSec === Number.MAX_SAFE_INTEGER ? Math.max(targetSecs + 60, 300) : maxVideoSec;
+          const fallbackSec = pickFreeSecond(occupied, targetSecs, safeMax);
+          if (fallbackSec !== null) {
+            await seekXiaohongshuVideo(videoEl, fallbackSec, fast);
+            const retryBtn = findModalAddChapterBtn(modal);
+            if (retryBtn && !isDisabledChapterControl(retryBtn)) {
+              retryBtn.click();
+              await sleep(fast ? 20 : 160);
+              items = Array.from(modal.querySelectorAll<HTMLElement>(".chapter-item"));
+              usedFallbackSec = items.length > beforeCount;
+            }
+          }
+        }
+
+        if (items.length <= beforeCount) {
+          const latestToast = readVisibleToast(doc) || toast;
+          if (latestToast) {
+            stopToast = latestToast;
+          }
+          if (/上限|最多/.test(latestToast)) {
+            hitPlatformLimit = true;
+            break;
+          }
+          if (isTimeConflictErr) {
+            continue;
+          }
+          break;
+        }
+      }
     }
 
+    const newlyAddedRow = reusableEmptyRow
+      ? null
+      : (items.find((it) => !existingItemSet.has(it)) ?? null);
     const editing =
+      reusableEmptyRow ??
+      newlyAddedRow ??
+      items.find(
+        (it) =>
+          it.getAttribute("is-confirmed") === "false" &&
+          !(it.querySelector<HTMLInputElement>(".title-field")?.value.trim()),
+      ) ??
+      items.find((it) => !(it.querySelector<HTMLInputElement>(".title-field")?.value.trim())) ??
       items.find((it) => it.getAttribute("is-confirmed") === "false") ??
       items[items.length - 1];
 
@@ -436,8 +977,40 @@ async function fillXiaohongshuChaptersModal(opts: {
     const titleEl = editing.querySelector<HTMLInputElement>(".title-field");
     const descEl = editing.querySelector<HTMLTextAreaElement>(".description-field");
 
-    // Batch edits with `{ blur: false }` so `ChapterItem` only fires `onActive` & `confirm`/`sort` ONCE per row!
+    // Batch edits synchronously with `{ blur: false }` in strict safe order:
+    // 1. `titleEl` FIRST — guarantees `s.value.title` is non-empty before any subsequent focus/blur
+    //    can emit `confirm` (`w()`), preventing parent `ChapterModal` from ever storing `text: ""`.
+    // 2. `descEl` SECOND — keeps timestamp unchanged so `s.value.sort()` cannot reorder this row mid-edit.
+    // 3. `hours/minutes/seconds` LAST — only touched when differing from target timestamp.
     let lastEditedEl: HTMLInputElement | HTMLTextAreaElement | null = null;
+
+    if (titleEl) {
+      const maxTitleLen = parseInt(titleEl.getAttribute("maxlength") || "11", 10) || 11;
+      const cleanTitle = ch.title.trim() || `第${i + 1}段`;
+      const titleRes = truncateUtf16Safe(cleanTitle, maxTitleLen);
+      const explicitDesc = ch.description?.trim() ?? "";
+
+      if (titleRes.truncated) {
+        truncatedCount++;
+      }
+      setNativeInputValue(titleEl, titleRes.value, { blur: false });
+      lastEditedEl = titleEl;
+
+      if (descEl) {
+        const maxDescLen = parseInt(descEl.getAttribute("maxlength") || "100", 10) || 100;
+        if (explicitDesc) {
+          setNativeInputValue(descEl, truncateUtf16Safe(explicitDesc, maxDescLen).value, {
+            blur: false,
+          });
+          lastEditedEl = descEl;
+        } else if (titleRes.truncated) {
+          setNativeInputValue(descEl, truncateUtf16Safe(cleanTitle, maxDescLen).value, {
+            blur: false,
+          });
+          lastEditedEl = descEl;
+        }
+      }
+    }
 
     // Only write time fields when they differ from intended timestamp (e.g. jsdom / fallback retry)
     const occupiedOthers = usedFallbackSec ? readOccupiedChapterSeconds(modal, editing) : [];
@@ -465,39 +1038,31 @@ async function fillXiaohongshuChaptersModal(opts: {
       }
     }
 
-    if (titleEl) {
-      const maxTitleLen = parseInt(titleEl.getAttribute("maxlength") || "11", 10) || 11;
-      const cleanTitle = ch.title.trim();
-      const titleRes = truncateUtf16Safe(cleanTitle, maxTitleLen);
-      const explicitDesc = ch.description?.trim() ?? "";
-
-      if (titleRes.truncated) {
-        truncatedCount++;
-      }
-      setNativeInputValue(titleEl, titleRes.value, { blur: false });
-      lastEditedEl = titleEl;
-
-      if (descEl) {
-        const maxDescLen = parseInt(descEl.getAttribute("maxlength") || "100", 10) || 100;
-        if (explicitDesc) {
-          setNativeInputValue(descEl, truncateUtf16Safe(explicitDesc, maxDescLen).value, {
-            blur: false,
-          });
-          lastEditedEl = descEl;
-        } else if (titleRes.truncated) {
-          setNativeInputValue(descEl, truncateUtf16Safe(cleanTitle, maxDescLen).value, {
-            blur: false,
-          });
-          lastEditedEl = descEl;
-        }
-      }
+    // Commit current chapter row (`w()` -> `emit("confirm")` -> `is-confirmed="true"`) deterministically.
+    // CRITICAL: When triggered from the Chrome Side Panel or background queue, `document.hasFocus()` is
+    // `false`, so Chromium suppresses native `blur` events from `el.blur()`! Dispatching `keydown("Enter")`
+    // invokes Xiaohongshu's `ChapterItem` Enter handler directly (`w()`) regardless of window focus,
+    // followed by an explicit `FocusEvent("blur")` so parent `s.value[n].text` is ALWAYS populated!
+    const commitTarget = titleEl ?? lastEditedEl;
+    if (commitTarget) {
+      commitTarget.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
     }
-
-    // Commit current chapter row (`is-confirmed="true"`) cleanly ONCE via blur + header click
-    lastEditedEl?.blur();
+    if (lastEditedEl) {
+      lastEditedEl.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+      lastEditedEl.blur();
+    }
     const headerTitle = queryDeep<HTMLElement>(".chapter-list-title", modal);
     headerTitle?.click();
-    await humanDelay(35, 70);
+    await sleep(fast ? 15 : 85);
     filledCount++;
   }
 
@@ -506,17 +1071,64 @@ async function fillXiaohongshuChaptersModal(opts: {
     return {
       status: "warning",
       message: `已打开小红书章节弹窗但未能添加章节${stopToast ? `（平台提示：${stopToast}）` : ""}。可手动复制：\n${chaptersText}`,
-      selectorUsed: ".creator-chapter-content",
+      selectorUsed: modalSelectorUsed,
     };
   }
 
-  // Click "保存章节" (.confirm-button) and wait for modal close
-  const confirmBtn = queryDeep<HTMLButtonElement>(".confirm-button", modal);
+  // Final pre-save commit sweep: ensure no `.chapter-item` remains uncommitted (`is-confirmed="false"`)
+  const finalItems = Array.from(modal.querySelectorAll<HTMLElement>(".chapter-item"));
+  let committedAnyPending = false;
+  for (const item of finalItems) {
+    if (item.getAttribute("is-confirmed") === "false") {
+      const tInput = item.querySelector<HTMLInputElement>(".title-field");
+      if (tInput && tInput.value.trim()) {
+        tInput.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        tInput.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+        committedAnyPending = true;
+      }
+    }
+  }
+  if (committedAnyPending) {
+    await sleep(fast ? 15 : 100);
+  }
+
+  // Click "保存章节" (.confirm-button) and wait for modal close (works even in background tabs at opacity: 0)
+  const confirmBtn = findModalConfirmBtn(modal);
   let saved = false;
-  if (confirmBtn && !confirmBtn.disabled && !confirmBtn.className.includes("disabled")) {
+  let saveToast = "";
+  if (confirmBtn && !isDisabledChapterControl(confirmBtn)) {
+    const wasVisibleBeforeSave = isElementVisible(modal);
     confirmBtn.click();
-    await sleep(fast ? 30 : 450);
-    saved = !modal.isConnected || !isElementVisible(modal);
+    const closeDeadline = Date.now() + (fast ? 60 : 1500);
+    while (Date.now() < closeDeadline) {
+      await sleep(fast ? 15 : 100);
+      if (!modal.isConnected || !isModalNotDisplayHidden(modal)) {
+        saved = true;
+        break;
+      }
+      if (wasVisibleBeforeSave && !isElementVisible(modal)) {
+        saved = true;
+        break;
+      }
+      const toast = readVisibleToast(doc);
+      if (toast) {
+        saveToast = toast;
+      }
+    }
+    if (saved) {
+      saveToast = "";
+    } else if (!saveToast) {
+      saveToast = readVisibleToast(doc);
+    }
   }
 
   const truncNote = truncatedCount > 0 ? `（其中 ${truncatedCount} 条超过小红书 11 字上限，已自动精简标题并将完整标题写入章节描述）` : "";
@@ -524,6 +1136,7 @@ async function fillXiaohongshuChaptersModal(opts: {
     skippedConflictCount > 0
       ? `（已自动去重/跳过 ${skippedConflictCount} 条时刻点重复或间隔不足 3 秒的章节）`
       : "";
+  const saveToastNote = saveToast ? `（平台提示：${saveToast}）` : "";
 
   if (filledCount < dedupedChapters.length) {
     const limitReason = hitPlatformLimit
@@ -533,8 +1146,8 @@ async function fillXiaohongshuChaptersModal(opts: {
         : "";
     return {
       status: saved && hitPlatformLimit ? "success" : "warning",
-      message: `已填充${saved ? "并保存" : ""} ${filledCount}/${chapters.length} 个章节${limitReason}${conflictNote}${truncNote}`,
-      selectorUsed: ".creator-chapter-content",
+      message: `已填充${saved ? "并保存" : ""} ${filledCount}/${chapters.length} 个章节${limitReason}${saveToastNote}${conflictNote}${truncNote}`,
+      selectorUsed: modalSelectorUsed,
     };
   }
 
@@ -542,8 +1155,8 @@ async function fillXiaohongshuChaptersModal(opts: {
     status: saved ? "success" : "warning",
     message: saved
       ? `已填充并保存 ${filledCount} 个小红书视频章节${conflictNote}${truncNote}`
-      : `已填充 ${filledCount} 个章节，请手动点击弹窗右下角「保存章节」${conflictNote}${truncNote}`,
-    selectorUsed: ".creator-chapter-content",
+      : `已填充 ${filledCount} 个章节${saveToastNote}，请手动点击弹窗右下角「保存章节」${conflictNote}${truncNote}`,
+    selectorUsed: modalSelectorUsed,
   };
 }
 
@@ -902,7 +1515,7 @@ export const xiaohongshuAdapter: PlatformAdapter = {
         chapters: resolved.chapters,
         chaptersText: resolved.chaptersText,
         enabled: chaptersEnabled,
-        sectionTriggerTexts: ["添加章节", "视频章节", "标记重点", "章节设置", "分段", "章节"],
+        sectionTriggerTexts: ["添加章节", "视频章节", "标记重点", "章节设置", "分段"],
         addRowButtonTexts: ["添加章节", "新增章节", "添加重点", "标记重点", "添加分段", "+ 添加"],
         defaultContainerSelectors: [
           '[class*="video-chapter"]',

@@ -10,8 +10,8 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -19,9 +19,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 use uuid::Uuid;
 
+use crate::chrome::{
+    detect_chrome_profiles, find_extension_dist_dir, launch_chrome_for_account, render_pairing_html,
+};
 use crate::error::{AppError, AppResult};
 use crate::external_sync::sync_from_external_api;
 use crate::mcp::{handle_mcp_payload, jsonrpc_error, McpDispatchOutcome};
@@ -35,13 +39,17 @@ use crate::media_library::{
     resolve_root_dir, resolve_work_folder, write_work_sidecar,
 };
 use crate::models::{
-    expand_tilde_path, BackupBundle, BindAssetJsonRequest, CreateTemplateRequest,
-    CreateWorkRequest, DeleteResponse, ExternalApiConfig, ExtractFrameRequest, FillReport,
-    HealthResponse, ImportBackupRequest, ImportBackupResponse, MediaLibraryStats, MediaStorageMode,
-    MigrateMediaRequest, MigrateMediaResponse, OpenDirRequest, OpenDirResponse,
+    expand_tilde_path, Account, BackupBundle, BindAssetJsonRequest, ClearFinishedJobsRequest,
+    ConnectedExtensionSession, CreateAccountRequest, CreateTemplateRequest, CreateWorkRequest,
+    DeleteResponse, DetectedChromeProfile, EnqueuePublishJobsRequest, EnqueuePublishJobsResponse,
+    ExternalApiConfig, ExtractFrameRequest, FillReport, HealthResponse, ImportBackupRequest,
+    ImportBackupResponse, JobProgressUpdate, LaunchAccountBrowserRequest,
+    LaunchAccountBrowserResponse, MediaLibraryStats, MediaStorageMode, MigrateMediaRequest,
+    MigrateMediaResponse, OpenDirRequest, OpenDirResponse, PatchAccountRequest,
     PatchTemplateRequest, PatchWorkRequest, PickDirRequest, PickDirResponse, PlatformId,
-    ProbeVideoRequest, RevealRequest, RevealResponse, UpdatePublishStateRequest,
-    UploadAssetResponse, WsEvent,
+    ProbeVideoRequest, PublishDispatchMode, PublishJob, PublishJobStatus, PublishStatus,
+    RevealRequest, RevealResponse,
+    UpdatePublishStateRequest, UploadAssetResponse, WsEvent, DEFAULT_ACCOUNT_ID,
 };
 use crate::openapi::openapi_document;
 use crate::state::AppState;
@@ -138,7 +146,7 @@ async fn auth_middleware(
     }
 
     let path = req.uri().path();
-    if path == "/api/v1/health" || path == "/api/v1/docs" {
+    if path == "/api/v1/health" || path == "/api/v1/docs" || path == "/pair" {
         return Ok(next.run(req).await);
     }
 
@@ -188,6 +196,22 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/templates/{id}",
             patch(patch_template).delete(delete_template),
         )
+        .route("/api/v1/accounts", get(list_accounts).post(create_account))
+        .route("/api/v1/accounts/chrome-profiles", get(list_chrome_profiles))
+        .route(
+            "/api/v1/accounts/{id}",
+            get(get_account).patch(patch_account).delete(delete_account),
+        )
+        .route("/api/v1/accounts/{id}/launch", post(launch_account_browser))
+        .route("/api/v1/extensions/sessions", get(list_extension_sessions))
+        .route("/api/v1/jobs", get(list_publish_jobs))
+        .route("/api/v1/jobs/enqueue", post(enqueue_publish_jobs))
+        .route("/api/v1/jobs/clear-finished", post(clear_finished_publish_jobs))
+        .route("/api/v1/jobs/{id}", delete(delete_publish_job))
+        .route("/api/v1/jobs/{id}/cancel", post(cancel_publish_job))
+        .route("/api/v1/jobs/{id}/retry", post(retry_publish_job))
+        .route("/api/v1/jobs/{id}/resume", post(resume_publish_job))
+        .route("/pair", get(pairing_page_handler))
         .route("/api/v1/logs", get(list_logs).post(create_log))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
         .route("/api/v1/system/reveal", post(system_reveal))
@@ -242,7 +266,10 @@ async fn docs_handler(State(state): State<AppState>) -> Json<Value> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WorksQuery {
+    #[serde(alias = "account_id")]
+    account_id: Option<String>,
     q: Option<String>,
     status: Option<String>,
     platform: Option<String>,
@@ -256,7 +283,14 @@ async fn list_works(
 ) -> AppResult<Json<crate::models::WorksListResponse>> {
     let db = state.db.clone();
     let res = tokio::task::spawn_blocking(move || {
-        db.list_works(query.q, query.status, query.platform, query.limit, query.offset)
+        db.list_works_scoped(
+            query.account_id,
+            query.q,
+            query.status,
+            query.platform,
+            query.limit,
+            query.offset,
+        )
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -503,6 +537,7 @@ async fn upload_asset(
 
     let final_canon = tokio::fs::canonicalize(&final_path)
         .await
+        .map(crate::media::strip_verbatim_prefix)
         .unwrap_or(final_path);
     let final_path_str = final_canon.to_string_lossy().to_string();
 
@@ -584,11 +619,19 @@ async fn upload_asset(
 
 // ---------------- Templates ----------------
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TemplatesQuery {
+    #[serde(alias = "account_id")]
+    account_id: Option<String>,
+}
+
 async fn list_templates(
     State(state): State<AppState>,
+    Query(query): Query<TemplatesQuery>,
 ) -> AppResult<Json<Vec<crate::models::TemplatePreset>>> {
     let db = state.db.clone();
-    let items = tokio::task::spawn_blocking(move || db.list_templates())
+    let items = tokio::task::spawn_blocking(move || db.list_templates_scoped(query.account_id))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
     Ok(Json(items))
@@ -634,6 +677,8 @@ async fn delete_template(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LogsQuery {
+    #[serde(alias = "account_id")]
+    account_id: Option<String>,
     work_id: Option<String>,
     platform: Option<String>,
     limit: Option<usize>,
@@ -645,7 +690,7 @@ async fn list_logs(
 ) -> AppResult<Json<Vec<FillReport>>> {
     let db = state.db.clone();
     let logs = tokio::task::spawn_blocking(move || {
-        db.list_logs(query.work_id, query.platform, query.limit)
+        db.list_logs_scoped(query.account_id, query.work_id, query.platform, query.limit)
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -1020,11 +1065,246 @@ async fn system_sync_external(
     Ok(Json(summary))
 }
 
+// ---------------- Multi-Account Workspaces & Chrome Profiles ----------------
+
+async fn list_accounts(State(state): State<AppState>) -> AppResult<Json<Vec<Account>>> {
+    let db = state.db.clone();
+    let items = tokio::task::spawn_blocking(move || db.list_accounts())
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(items))
+}
+
+async fn get_account(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<Json<Account>> {
+    let db = state.db.clone();
+    let acc = tokio::task::spawn_blocking(move || db.get_account(&id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(acc))
+}
+
+async fn create_account(
+    State(state): State<AppState>,
+    Json(req): Json<CreateAccountRequest>,
+) -> AppResult<impl IntoResponse> {
+    let db = state.db.clone();
+    let acc = tokio::task::spawn_blocking(move || db.create_account(req))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("account.created", json!({ "account": acc }));
+    Ok((StatusCode::CREATED, Json(acc)))
+}
+
+async fn patch_account(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PatchAccountRequest>,
+) -> AppResult<Json<Account>> {
+    let db = state.db.clone();
+    let acc = tokio::task::spawn_blocking(move || db.patch_account(&id, req))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("account.updated", json!({ "account": acc }));
+    Ok(Json(acc))
+}
+
+async fn delete_account(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<Json<DeleteResponse>> {
+    let db = state.db.clone();
+    let id_clone = id.clone();
+    tokio::task::spawn_blocking(move || db.delete_account(&id_clone))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("account.deleted", json!({ "id": id }));
+    Ok(Json(DeleteResponse { deleted: true, id }))
+}
+
+async fn list_chrome_profiles() -> AppResult<Json<Vec<DetectedChromeProfile>>> {
+    let profiles = tokio::task::spawn_blocking(detect_chrome_profiles)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(Json(profiles))
+}
+
+async fn launch_account_browser(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<LaunchAccountBrowserRequest>,
+) -> AppResult<Json<LaunchAccountBrowserResponse>> {
+    let db = state.db.clone();
+    let acc = tokio::task::spawn_blocking(move || db.get_account(&id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    let urls = req.urls.unwrap_or_default();
+    let open_pairing = req.open_pairing.unwrap_or(false);
+    let port = state.port;
+    let res = tokio::task::spawn_blocking(move || {
+        launch_chrome_for_account(&acc, port, &urls, open_pairing)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    Ok(Json(res))
+}
+
+async fn list_extension_sessions(
+    State(state): State<AppState>,
+) -> Json<Vec<ConnectedExtensionSession>> {
+    Json(state.list_extension_sessions())
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PairQuery {
+    #[serde(alias = "account_id")]
+    account_id: Option<String>,
+}
+
+async fn pairing_page_handler(
+    State(state): State<AppState>,
+    Query(query): Query<PairQuery>,
+) -> AppResult<Html<String>> {
+    let target_id = query
+        .account_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+    let db = state.db.clone();
+    let acc = tokio::task::spawn_blocking(move || {
+        db.get_account(&target_id)
+            .or_else(|_| db.get_account(DEFAULT_ACCOUNT_ID))
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    let ext_dist = find_extension_dist_dir().map(|p| p.to_string_lossy().to_string());
+    Ok(Html(render_pairing_html(
+        &acc,
+        state.port,
+        ext_dist.as_deref(),
+    )))
+}
+
+// ---------------- Serial Auto-Publish Queue ----------------
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PublishJobsQuery {
+    #[serde(alias = "account_id")]
+    account_id: Option<String>,
+    #[serde(alias = "work_id")]
+    work_id: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_publish_jobs(
+    State(state): State<AppState>,
+    Query(query): Query<PublishJobsQuery>,
+) -> AppResult<Json<Vec<PublishJob>>> {
+    let db = state.db.clone();
+    let jobs = tokio::task::spawn_blocking(move || {
+        db.list_publish_jobs(query.account_id, query.work_id, query.status, query.limit)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(jobs))
+}
+
+async fn enqueue_publish_jobs(
+    State(state): State<AppState>,
+    Json(req): Json<EnqueuePublishJobsRequest>,
+) -> AppResult<impl IntoResponse> {
+    let db = state.db.clone();
+    let res: EnqueuePublishJobsResponse =
+        tokio::task::spawn_blocking(move || db.enqueue_publish_jobs(req))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    for job in &res.jobs {
+        state.broadcast("job.created", json!({ "job": job }));
+    }
+    if !res.jobs.is_empty() {
+        state.scheduler_notify.notify_one();
+    }
+
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn cancel_publish_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<Json<PublishJob>> {
+    let db = state.db.clone();
+    let job = tokio::task::spawn_blocking(move || db.cancel_publish_job(&id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("job.updated", json!({ "job": job }));
+    state.scheduler_notify.notify_one();
+    Ok(Json(job))
+}
+
+async fn retry_publish_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<Json<PublishJob>> {
+    let db = state.db.clone();
+    let job = tokio::task::spawn_blocking(move || db.retry_or_resume_publish_job(&id, false))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("job.updated", json!({ "job": job }));
+    state.scheduler_notify.notify_one();
+    Ok(Json(job))
+}
+
+async fn resume_publish_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<Json<PublishJob>> {
+    let db = state.db.clone();
+    let job = tokio::task::spawn_blocking(move || db.retry_or_resume_publish_job(&id, true))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("job.updated", json!({ "job": job }));
+    state.scheduler_notify.notify_one();
+    Ok(Json(job))
+}
+
+async fn delete_publish_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<Json<DeleteResponse>> {
+    let db = state.db.clone();
+    let id_clone = id.clone();
+    tokio::task::spawn_blocking(move || db.delete_publish_job(&id_clone))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("job.deleted", json!({ "id": id }));
+    state.scheduler_notify.notify_one();
+    Ok(Json(DeleteResponse { deleted: true, id }))
+}
+
+async fn clear_finished_publish_jobs(
+    State(state): State<AppState>,
+    Json(req): Json<ClearFinishedJobsRequest>,
+) -> AppResult<Json<Value>> {
+    let db = state.db.clone();
+    let deleted = tokio::task::spawn_blocking(move || db.clear_finished_publish_jobs(req.account_id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
 // ---------------- WebSocket ----------------
 
 struct WsClientGuard {
     state: AppState,
-    counted_as_extension: bool,
+    extension_client_id: Option<String>,
 }
 
 impl Drop for WsClientGuard {
@@ -1034,11 +1314,12 @@ impl Drop for WsClientGuard {
             .ws_clients
             .fetch_sub(1, Ordering::Relaxed)
             .saturating_sub(1);
-        if self.counted_as_extension {
-            self.state.extension_clients.fetch_sub(1, Ordering::Relaxed);
+        if let Some(ref cid) = self.extension_client_id {
+            self.state.unregister_extension_session(cid);
             self.state.broadcast(
                 "extension.heartbeat",
                 json!({
+                    "clientId": cid,
                     "wsClients": remaining,
                     "disconnected": true
                 }),
@@ -1051,18 +1332,105 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Resp
     ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
 }
 
+async fn handle_incoming_job_progress(state: &AppState, payload: Value) {
+    let Ok(update) = serde_json::from_value::<JobProgressUpdate>(payload) else {
+        return;
+    };
+    let report_for_work = update.fill_report.clone();
+    let db = state.db.clone();
+    let updated_job = match tokio::task::spawn_blocking(move || db.update_publish_job_progress(update)).await {
+        Ok(Ok(j)) => j,
+        _ => return,
+    };
+
+    state.broadcast("job.updated", json!({ "job": updated_job }));
+
+    // Mirror terminal publish/fill states back onto the Work record + Fill Logs
+    if matches!(
+        updated_job.status,
+        PublishJobStatus::ReadyToPublish | PublishJobStatus::Published | PublishJobStatus::Failed
+    ) {
+        let publish_status = match updated_job.status {
+            PublishJobStatus::Published => Some(PublishStatus::Published),
+            PublishJobStatus::ReadyToPublish => Some(PublishStatus::Filled),
+            PublishJobStatus::Failed => Some(PublishStatus::Failed),
+            _ => None,
+        };
+        let db_work = state.db.clone();
+        let work_id = updated_job.work_id.clone();
+        let platform = updated_job.platform;
+        let published_url = updated_job.published_url.clone();
+        let last_error = updated_job.error_message.clone();
+        if let Ok(Ok((work, saved_log))) = tokio::task::spawn_blocking(move || {
+            db_work.update_publish_state(
+                &work_id,
+                platform,
+                UpdatePublishStateRequest {
+                    status: publish_status,
+                    published_url: published_url.map(Some),
+                    last_error: last_error.map(Some),
+                    fill_report: report_for_work,
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        {
+            state.broadcast("work.updated", json!({ "work": work }));
+            if let Some(log) = saved_log {
+                state.broadcast("log.created", json!({ "report": log }));
+            }
+        }
+    }
+
+    // Apply stagger delay ONLY for staggered-mode jobs that finished without cancellation
+    if updated_job.status.is_terminal() {
+        if updated_job.dispatch_mode == PublishDispatchMode::Staggered
+            && updated_job.stagger_seconds > 0
+            && updated_job.status != PublishJobStatus::Cancelled
+        {
+            let jitter = (Utc::now().timestamp_subsec_millis() % 5) as i64;
+            let delay = i64::from(updated_job.stagger_seconds) + jitter;
+            let db_stagger = state.db.clone();
+            let acc_id = updated_job.account_id.clone();
+            if let Ok(Ok(Some(staggered_next))) =
+                tokio::task::spawn_blocking(move || {
+                    db_stagger.set_next_queued_job_stagger(&acc_id, delay)
+                })
+                .await
+            {
+                state.broadcast("job.updated", json!({ "job": staggered_next }));
+            }
+        }
+        state.scheduler_notify.notify_one();
+    }
+}
+
 async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     state.ws_clients.fetch_add(1, Ordering::Relaxed);
     let mut guard = WsClientGuard {
         state: state.clone(),
-        counted_as_extension: false,
+        extension_client_id: None,
     };
 
     let mut rx = state.ws_tx.subscribe();
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<WsEvent>();
     let (mut sender, mut receiver) = socket.split();
 
     loop {
         tokio::select! {
+            direct_evt = direct_rx.recv() => {
+                match direct_evt {
+                    Some(ws_event) => {
+                        if let Ok(text) = serde_json::to_string(&ws_event) {
+                            if sender.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
             evt = rx.recv() => {
                 match evt {
                     Ok(ws_event) => {
@@ -1093,22 +1461,70 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                                         let _ = sender.send(Message::Text(s.into())).await;
                                     }
                                 }
-                                "extension.heartbeat" => {
-                                    if !guard.counted_as_extension {
-                                        guard.counted_as_extension = true;
-                                        state.extension_clients.fetch_add(1, Ordering::Relaxed);
-                                    }
+                                "extension.hello" | "extension.heartbeat" => {
                                     let mut payload = val
                                         .get("payload")
                                         .cloned()
                                         .unwrap_or_else(|| json!({}));
+                                    let client_id = payload
+                                        .get("clientId")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| {
+                                            guard
+                                                .extension_client_id
+                                                .clone()
+                                                .unwrap_or_else(|| format!("ext-{}", &Uuid::new_v4().simple().to_string()[..8]))
+                                        });
+                                    let account_id = payload
+                                        .get("accountId")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    let platform = payload
+                                        .get("platform")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| PlatformId::from_str(s).ok());
+                                    let url = payload
+                                        .get("url")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    let ext_version = payload
+                                        .get("extensionVersion")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+
+                                    if let Some(prev_cid) = &guard.extension_client_id {
+                                        if prev_cid != &client_id {
+                                            state.unregister_extension_session(prev_cid);
+                                        }
+                                    }
+                                    guard.extension_client_id = Some(client_id.clone());
+
                                     if let Some(obj) = payload.as_object_mut() {
+                                        obj.insert("clientId".to_string(), json!(client_id));
                                         obj.insert(
                                             "wsClients".to_string(),
                                             json!(state.ws_clients.load(Ordering::Relaxed)),
                                         );
                                     }
                                     state.broadcast("extension.heartbeat", payload);
+
+                                    state.register_extension_session(
+                                        client_id.clone(),
+                                        account_id.clone(),
+                                        platform,
+                                        url,
+                                        ext_version,
+                                        direct_tx.clone(),
+                                    );
+                                }
+                                "job.progress" => {
+                                    let payload = val
+                                        .get("payload")
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({}));
+                                    handle_incoming_job_progress(&state, payload).await;
                                 }
                                 _ => {}
                             }

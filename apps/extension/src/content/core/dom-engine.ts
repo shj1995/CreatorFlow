@@ -837,7 +837,19 @@ function findDeepestLastBlock(root: HTMLElement): HTMLElement | null {
 function isDeepestLastBlockEmpty(root: HTMLElement): boolean {
   const lastBlock = findDeepestLastBlock(root);
   if (!lastBlock) return false;
-  return normalizeNbsp(lastBlock.textContent ?? "").trim().length === 0;
+  return stripZeroWidthAndNbsp(lastBlock.textContent ?? "").trim().length === 0;
+}
+
+function isAtomicOrNonEditableNode(el: HTMLElement): boolean {
+  return (
+    VOID_OR_ATOMIC_TAGS.has(el.tagName) ||
+    el.getAttribute("contenteditable") === "false" ||
+    el.hasAttribute("data-mention") ||
+    el.getAttribute("is-tag") === "true" ||
+    el.hasAttribute("data-tag-name") ||
+    el.classList.contains("at-tag-item") ||
+    el.classList.contains("at-user-item")
+  );
 }
 
 function findDeepestLastCaretAnchor(root: HTMLElement): { container: Node; offset: number } {
@@ -873,14 +885,64 @@ function findDeepestLastCaretAnchor(root: HTMLElement): { container: Node; offse
     const lastChild = children[pickedIndex];
 
     if (lastChild.nodeType === Node.TEXT_NODE) {
+      const raw = lastChild.textContent ?? "";
+      // Zero-width-only sentinel text nodes (e.g. Slate/editor-kit `\u200B`) must anchor at offset 0
+      if (/^[\u200B\u200C\u200D\uFEFF]+$/.test(raw)) {
+        return { container: lastChild, offset: 0 };
+      }
       return {
         container: lastChild,
-        offset: (lastChild.textContent ?? "").length,
+        offset: raw.length,
       };
     }
 
     if (lastChild.nodeType === Node.ELEMENT_NODE) {
       const childEl = lastChild as HTMLElement;
+
+      // ByteDance editor-kit / Slate trailing `span[data-enter="true"]` sentinel (analogous to trailing <br>):
+      // NEVER place caret AFTER its `\u200B` text node (invalid Slate point!). Anchor at the preceding
+      // content node's end, or at offset 0 of the sentinel on an empty line.
+      if (childEl.getAttribute("data-enter") === "true") {
+        let prevIndex = -1;
+        for (let j = pickedIndex - 1; j >= 0; j--) {
+          const sibling = children[j];
+          if (sibling.nodeType === Node.COMMENT_NODE) continue;
+          if (sibling.nodeType === Node.TEXT_NODE) {
+            const raw = sibling.textContent ?? "";
+            if (raw.length === 0) continue;
+            if (containsBlocks && /^[\r\n\t ]+$/.test(raw)) continue;
+          }
+          prevIndex = j;
+          break;
+        }
+        if (prevIndex >= 0) {
+          const prevNode = children[prevIndex];
+          if (prevNode.nodeType === Node.TEXT_NODE) {
+            const raw = prevNode.textContent ?? "";
+            return {
+              container: prevNode,
+              offset: /^[\u200B\u200C\u200D\uFEFF]+$/.test(raw) ? 0 : raw.length,
+            };
+          }
+          if (prevNode.nodeType === Node.ELEMENT_NODE) {
+            const prevEl = prevNode as HTMLElement;
+            if (prevEl.tagName === "BR" || isAtomicOrNonEditableNode(prevEl)) {
+              if (childEl.firstChild && childEl.firstChild.nodeType === Node.TEXT_NODE) {
+                return { container: childEl.firstChild, offset: 0 };
+              }
+              return { container: currentEl, offset: prevIndex + 1 };
+            }
+            if (prevEl.childNodes.length > 0) {
+              current = prevEl;
+              continue;
+            }
+          }
+        }
+        if (childEl.firstChild && childEl.firstChild.nodeType === Node.TEXT_NODE) {
+          return { container: childEl.firstChild, offset: 0 };
+        }
+        return { container: currentEl, offset: pickedIndex };
+      }
 
       // ProseMirror/TipTap/Quill trailing <br>: position right BEFORE that <br> inside its parent block
       if (childEl.tagName === "BR") {
@@ -895,15 +957,8 @@ function findDeepestLastCaretAnchor(root: HTMLElement): { container: Node; offse
       }
 
       // Never descend into void elements or non-editable / atomic mention & topic chips
-      // (including Kuaishou's `<span is-tag="true"><span class="at-tag-item" data-tag-name="...">`)
-      if (
-        VOID_OR_ATOMIC_TAGS.has(childEl.tagName) ||
-        childEl.getAttribute("contenteditable") === "false" ||
-        childEl.getAttribute("is-tag") === "true" ||
-        childEl.hasAttribute("data-tag-name") ||
-        childEl.classList.contains("at-tag-item") ||
-        childEl.classList.contains("at-user-item")
-      ) {
+      // (including Douyin `[data-mention="#"]` and Kuaishou `<span is-tag="true"><span class="at-tag-item">`)
+      if (isAtomicOrNonEditableNode(childEl)) {
         return { container: currentEl, offset: pickedIndex + 1 };
       }
 
@@ -1098,7 +1153,12 @@ export function setRichTextValue(
   };
 
   // For Slate / ByteDance editor-kit replace mode, clear existing text & mention pills cleanly first
-  if (!append && el.hasAttribute("data-slate-editor") && typeof doc.execCommand === "function") {
+  if (
+    !append &&
+    el.hasAttribute("data-slate-editor") &&
+    typeof doc.execCommand === "function" &&
+    (beforeText.trim().length > 0 || el.querySelectorAll("[data-mention]").length > 0)
+  ) {
     try {
       doc.execCommand("selectAll", false);
       doc.execCommand("delete", false);
@@ -1202,19 +1262,10 @@ function createSyntheticFileList(file: File): FileList {
  * Injects binary bytes as a real File into an <input type="file"> element via DataTransfer
  * (with automatic jsdom fallback when DataTransfer is unavailable).
  */
-export function injectFileToInput(
+export function injectFileObjectToInput(
   inputEl: HTMLInputElement,
-  bytes: Uint8Array,
-  fileName: string,
-  mimeType: string,
+  file: File,
 ): boolean {
-  const safeBytes = new Uint8Array(bytes.byteLength);
-  safeBytes.set(bytes);
-  const file = new File([safeBytes], fileName, {
-    type: mimeType || "application/octet-stream",
-    lastModified: Date.now(),
-  });
-
   let assigned = false;
   if (typeof DataTransfer !== "undefined") {
     try {
@@ -1243,6 +1294,21 @@ export function injectFileToInput(
   inputEl.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
 
   return assigned;
+}
+
+export function injectFileToInput(
+  inputEl: HTMLInputElement,
+  bytes: Uint8Array,
+  fileName: string,
+  mimeType: string,
+): boolean {
+  const safeBytes = new Uint8Array(bytes.byteLength);
+  safeBytes.set(bytes);
+  const file = new File([safeBytes], fileName, {
+    type: mimeType || "application/octet-stream",
+    lastModified: Date.now(),
+  });
+  return injectFileObjectToInput(inputEl, file);
 }
 
 /**

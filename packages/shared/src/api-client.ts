@@ -1,15 +1,23 @@
 import {
+  Account,
   AppSettings,
   AssetKind,
   BackupBundle,
+  ConnectedExtensionSession,
+  CreateAccountInput,
   CreateTemplateInput,
   CreateWorkInput,
   DeleteResponse,
+  DetectedChromeProfile,
+  EnqueuePublishJobsInput,
+  EnqueuePublishJobsResponse,
   ExtractFrameRequest,
   ExtractFrameResponse,
   FillReport,
   HealthResponse,
   ImportBackupResponse,
+  LaunchAccountBrowserRequest,
+  LaunchAccountBrowserResponse,
   LogsQueryParams,
   McpTestResponse,
   McpToolSummary,
@@ -21,9 +29,12 @@ import {
   PickDirectoryResponse,
   PlatformId,
   ProbeVideoResponse,
+  PublishJob,
+  PublishJobsQueryParams,
   RevealResponse,
   SyncExternalResponse,
   TemplatePreset,
+  UpdateAccountInput,
   UpdatePublishStateInput,
   UpdateTemplateInput,
   UpdateWorkInput,
@@ -182,6 +193,7 @@ export class CreatorFlowApiClient {
 
   listWorks(params?: WorksQueryParams): Promise<WorksListResponse> {
     return this.requestJson<WorksListResponse>("GET", "/api/v1/works", undefined, {
+      accountId: params?.accountId,
       q: params?.q,
       status: params?.status,
       platform: params?.platform,
@@ -325,8 +337,10 @@ export class CreatorFlowApiClient {
 
   // ---- Templates ----
 
-  listTemplates(): Promise<TemplatePreset[]> {
-    return this.requestJson<TemplatePreset[]>("GET", "/api/v1/templates");
+  listTemplates(params?: { accountId?: string }): Promise<TemplatePreset[]> {
+    return this.requestJson<TemplatePreset[]>("GET", "/api/v1/templates", undefined, {
+      accountId: params?.accountId,
+    });
   }
 
   createTemplate(input: CreateTemplateInput): Promise<TemplatePreset> {
@@ -348,10 +362,97 @@ export class CreatorFlowApiClient {
     );
   }
 
+  // ---- Accounts & Multi-Profile Browser Management ----
+
+  listAccounts(): Promise<Account[]> {
+    return this.requestJson<Account[]>("GET", "/api/v1/accounts");
+  }
+
+  getAccount(id: string): Promise<Account> {
+    return this.requestJson<Account>("GET", `/api/v1/accounts/${encodeURIComponent(id)}`);
+  }
+
+  createAccount(input: CreateAccountInput): Promise<Account> {
+    return this.requestJson<Account>("POST", "/api/v1/accounts", input);
+  }
+
+  updateAccount(id: string, patch: UpdateAccountInput): Promise<Account> {
+    return this.requestJson<Account>("PATCH", `/api/v1/accounts/${encodeURIComponent(id)}`, patch);
+  }
+
+  deleteAccount(id: string): Promise<DeleteResponse> {
+    return this.requestJson<DeleteResponse>("DELETE", `/api/v1/accounts/${encodeURIComponent(id)}`);
+  }
+
+  detectChromeProfiles(): Promise<DetectedChromeProfile[]> {
+    return this.requestJson<DetectedChromeProfile[]>("GET", "/api/v1/accounts/chrome-profiles");
+  }
+
+  launchAccountBrowser(
+    accountId: string,
+    req?: LaunchAccountBrowserRequest,
+  ): Promise<LaunchAccountBrowserResponse> {
+    return this.requestJson<LaunchAccountBrowserResponse>(
+      "POST",
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/launch`,
+      req ?? {},
+    );
+  }
+
+  listExtensionSessions(): Promise<ConnectedExtensionSession[]> {
+    return this.requestJson<ConnectedExtensionSession[]>("GET", "/api/v1/extensions/sessions");
+  }
+
+  // ---- Multi-Platform Auto-Publish Queue ----
+
+  listPublishJobs(params?: PublishJobsQueryParams): Promise<PublishJob[]> {
+    return this.requestJson<PublishJob[]>("GET", "/api/v1/jobs", undefined, {
+      accountId: params?.accountId,
+      workId: params?.workId,
+      status: params?.status,
+      limit: params?.limit,
+    });
+  }
+
+  /**
+   * Enqueue works into the per-account publish queue.
+   * Defaults to `dispatchMode: "concurrent"` (parallel across different platforms,
+   * serialized per account+platform); pass `dispatchMode: "staggered"` with `staggerSeconds`
+   * to run platforms one by one with an interval delay.
+   */
+  enqueuePublishJobs(input: EnqueuePublishJobsInput): Promise<EnqueuePublishJobsResponse> {
+    return this.requestJson<EnqueuePublishJobsResponse>("POST", "/api/v1/jobs/enqueue", input);
+  }
+
+  cancelPublishJob(id: string): Promise<PublishJob> {
+    return this.requestJson<PublishJob>("POST", `/api/v1/jobs/${encodeURIComponent(id)}/cancel`);
+  }
+
+  retryPublishJob(id: string): Promise<PublishJob> {
+    return this.requestJson<PublishJob>("POST", `/api/v1/jobs/${encodeURIComponent(id)}/retry`);
+  }
+
+  resumePublishJob(id: string): Promise<PublishJob> {
+    return this.requestJson<PublishJob>("POST", `/api/v1/jobs/${encodeURIComponent(id)}/resume`);
+  }
+
+  deletePublishJob(id: string): Promise<DeleteResponse> {
+    return this.requestJson<DeleteResponse>("DELETE", `/api/v1/jobs/${encodeURIComponent(id)}`);
+  }
+
+  clearFinishedPublishJobs(accountId?: string): Promise<{ deleted: number }> {
+    return this.requestJson<{ deleted: number }>(
+      "POST",
+      "/api/v1/jobs/clear-finished",
+      accountId ? { accountId } : {},
+    );
+  }
+
   // ---- Logs ----
 
   listLogs(params?: LogsQueryParams): Promise<FillReport[]> {
     return this.requestJson<FillReport[]>("GET", "/api/v1/logs", undefined, {
+      accountId: params?.accountId,
       workId: params?.workId,
       platform: params?.platform,
       limit: params?.limit,

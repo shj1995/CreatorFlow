@@ -40,6 +40,7 @@ import {
 
 const PLATFORM_ID = "kuaishou" as const;
 
+const KUAISHOU_MAX_TAGS = PLATFORM_RULES.kuaishou.limits.maxTags;
 const KUAISHOU_MAX_CHAPTERS = 10;
 const KUAISHOU_MAX_CHAPTER_TITLE_UTF16 = 12;
 const KUAISHOU_MIN_CHAPTER_GAP_SECS = 6; // Kuaishou enforces strictly > 5s (Math.abs(t2 - t1) <= 5 rejected)
@@ -395,7 +396,7 @@ async function fillKuaishouLiveTags(
     if (seen.has(key)) continue;
     seen.add(key);
     uniqueTags.push(clean);
-    if (uniqueTags.length >= 5) break;
+    if (uniqueTags.length >= KUAISHOU_MAX_TAGS) break;
   }
 
   if (uniqueTags.length === 0) {
@@ -1036,8 +1037,8 @@ export const kuaishouAdapter: PlatformAdapter = {
       };
     });
 
-    // 4. #Topic tags (max 5 topics)
-    await executeStep("tags", "添加 #话题 标签 (最多5个)", async () => {
+    // 4. #Topic tags (max 4 topics)
+    await executeStep("tags", `添加 #话题 标签 (最多${KUAISHOU_MAX_TAGS}个)`, async () => {
       if (!ctx.options.fillTags) {
         return { status: "skipped", message: "已跳过话题标签" };
       }
@@ -1104,8 +1105,8 @@ export const kuaishouAdapter: PlatformAdapter = {
           status: "success",
           message:
             chipCount > 0
-              ? `已添加 ${chipCount}/${added} 个快手 #话题标签（上限 5 个）`
-              : `已依次填入 ${added} 个 #话题（上限 5 个）`,
+              ? `已添加 ${chipCount}/${added} 个快手 #话题标签（上限 ${KUAISHOU_MAX_TAGS} 个）`
+              : `已依次填入 ${added} 个 #话题（上限 ${KUAISHOU_MAX_TAGS} 个）`,
           selectorUsed,
         };
       }
@@ -1113,7 +1114,7 @@ export const kuaishouAdapter: PlatformAdapter = {
       const added = await inputSequentialTags(targetEl, resolved.tags, {
         trigger: "dropdown",
         prefixHash: true,
-        maxTags: 5,
+        maxTags: KUAISHOU_MAX_TAGS,
         placement: tagPlacement,
         dropdownItemSelector:
           '[class*="topic-item"], [role="option"], [class*="suggest"] li, [class*="dropdown"] li',
@@ -1122,7 +1123,7 @@ export const kuaishouAdapter: PlatformAdapter = {
 
       return {
         status: "success",
-        message: `已依次添加 ${added} 个 #话题（上限 5 个）`,
+        message: `已依次添加 ${added} 个 #话题（上限 ${KUAISHOU_MAX_TAGS} 个）`,
         selectorUsed,
       };
     });

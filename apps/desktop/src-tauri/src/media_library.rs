@@ -414,6 +414,7 @@ pub async fn import_local_asset(
 
     let stored_canon = tokio::fs::canonicalize(&dest_path)
         .await
+        .map(crate::media::strip_verbatim_prefix)
         .unwrap_or(dest_path);
     let stored_len = tokio::fs::metadata(&stored_canon)
         .await
@@ -971,16 +972,12 @@ pub async fn open_directory(path: &Path) -> AppResult<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let status = Command::new("explorer")
-            .arg(&canonical)
+        // explorer.exe exits with code 1 even on success; only a spawn failure is an error
+        Command::new("explorer")
+            .arg(crate::media::strip_verbatim_prefix(canonical.clone()))
             .status()
             .await
             .map_err(|e| AppError::Internal(format!("Failed to open Explorer: {e}")))?;
-        if !status.success() {
-            return Err(AppError::Internal(format!(
-                "explorer exited with status: {status}"
-            )));
-        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -997,7 +994,7 @@ pub async fn open_directory(path: &Path) -> AppResult<String> {
         }
     }
 
-    Ok(canonical.to_string_lossy().to_string())
+    Ok(crate::media::strip_verbatim_prefix(canonical).to_string_lossy().to_string())
 }
 
 pub async fn pick_directory(default_path: Option<&str>) -> AppResult<PickDirResponse> {
@@ -1067,7 +1064,35 @@ pub async fn pick_directory(default_path: Option<&str>) -> AppResult<PickDirResp
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let start_dir = default_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde_path)
+            .filter(|p| p.is_dir());
+        let picked = tokio::task::spawn_blocking(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("选择 CreatorFlow 默认媒体库目录");
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog.pick_folder()
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to launch folder picker: {e}")))?;
+        Ok(match picked {
+            Some(dir) => PickDirResponse {
+                cancelled: false,
+                path: Some(dir.to_string_lossy().to_string()),
+            },
+            None => PickDirResponse {
+                cancelled: true,
+                path: None,
+            },
+        })
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = default_path;
         Ok(PickDirResponse {

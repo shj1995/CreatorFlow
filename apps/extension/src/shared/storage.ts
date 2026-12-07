@@ -1,6 +1,7 @@
 import {
   createDefaultExternalFieldMapping,
   createDefaultFillOptions,
+  DEFAULT_ACCOUNT_ID,
   DEFAULT_API_BASE_URL,
   type CustomSelectorsMap,
   type ExternalApiConfig,
@@ -16,6 +17,12 @@ export interface ExtensionSettings {
   mode: DataSourceMode;
   localApiUrl: string;
   localApiKey: string;
+  /** Bound CreatorFlow workspace account ID for this Chrome Profile */
+  accountId: string;
+  /** Display label of the bound account (synced from local desktop API or /pair page) */
+  accountName: string;
+  /** Keep a lightweight background runner WS connected so Desktop Publish Queue can dispatch jobs to this Chrome Profile */
+  enableBackgroundRunner: boolean;
   externalApi: ExternalApiConfig;
   customSelectors: CustomSelectorsMap;
   fillOptions: FillOptions;
@@ -34,6 +41,9 @@ export function createDefaultExtensionSettings(): ExtensionSettings {
     mode: "local",
     localApiUrl: DEFAULT_API_BASE_URL,
     localApiKey: "",
+    accountId: DEFAULT_ACCOUNT_ID,
+    accountName: "默认账号",
+    enableBackgroundRunner: true,
     externalApi: {
       enabled: false,
       baseUrl: "",
@@ -68,6 +78,15 @@ function mergeSettings(raw: Partial<ExtensionSettings> | undefined): ExtensionSe
         ? raw.localApiUrl.trim().replace(/\/+$/, "")
         : defaults.localApiUrl,
     localApiKey: typeof raw.localApiKey === "string" ? raw.localApiKey : defaults.localApiKey,
+    accountId:
+      typeof raw.accountId === "string" && raw.accountId.trim()
+        ? raw.accountId.trim()
+        : defaults.accountId,
+    accountName:
+      typeof raw.accountName === "string" && raw.accountName.trim()
+        ? raw.accountName.trim()
+        : defaults.accountName,
+    enableBackgroundRunner: raw.enableBackgroundRunner !== false,
     externalApi: {
       ...defaults.externalApi,
       ...(raw.externalApi ?? {}),

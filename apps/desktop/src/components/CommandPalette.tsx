@@ -12,6 +12,8 @@ import {
   Moon,
   RefreshCw,
   CornerDownLeft,
+  Rocket,
+  Users,
 } from 'lucide-react';
 import { Work } from '@creatorflow/shared';
 import { useApp } from '../context/AppContext';
@@ -98,6 +100,28 @@ export function CommandPalette({
         run: () => {
           onClose();
           onNavigate('works');
+        },
+      },
+      {
+        kind: 'action',
+        id: 'act-queue',
+        label: '前往：自动发布队列',
+        hint: 'Queue',
+        icon: Rocket,
+        run: () => {
+          onClose();
+          onNavigate('queue');
+        },
+      },
+      {
+        kind: 'action',
+        id: 'act-accounts',
+        label: '前往：账号矩阵与 Chrome 环境',
+        hint: 'Accounts',
+        icon: Users,
+        run: () => {
+          onClose();
+          onNavigate('accounts');
         },
       },
       {

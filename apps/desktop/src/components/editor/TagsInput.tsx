@@ -76,7 +76,7 @@ export function TagsInput({
               已添加 {tags.length} 个标签
             </span>
             <span>·</span>
-            <span>B站/小红书/视频号 ≤10 · 抖音/快手 ≤5</span>
+            <span>B站/小红书/视频号 ≤10 · 抖音 ≤5 · 快手 ≤4</span>
           </div>
           <div className="flex items-center gap-1.5 relative">
             {templates.length > 0 && (

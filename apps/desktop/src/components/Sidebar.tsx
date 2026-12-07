@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Film,
   Layers,
@@ -12,11 +12,23 @@ import {
   WifiOff,
   Puzzle,
   RefreshCw,
+  Rocket,
+  Users,
+  ChevronDown,
+  Check,
+  Chrome,
 } from 'lucide-react';
 import { PLATFORM_RULES } from '@creatorflow/shared';
 import { useApp } from '../context/AppContext';
+import { useToast } from './ui/Toast';
 
-export type NavSection = 'works' | 'templates' | 'logs' | 'settings';
+export type NavSection =
+  | 'works'
+  | 'queue'
+  | 'accounts'
+  | 'templates'
+  | 'logs'
+  | 'settings';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -41,16 +53,41 @@ export function Sidebar({
     health,
     connection,
     extensionPresence,
+    extensionSessions,
+    accounts,
+    activeAccount,
+    activeAccountId,
+    setActiveAccountId,
+    publishJobs,
     works,
     templates,
     logs,
     refreshAll,
+    launchAccountBrowser,
   } = useApp();
+  const toast = useToast();
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
   const scheduledCount = works.filter((w) => {
     if (w.common.scheduledAt) return true;
     return Object.values(w.platforms).some((p) => Boolean(p.scheduledAt));
   }).length;
+
+  const activeAccountOnline = extensionSessions.some(
+    (s) => s.accountId === activeAccountId,
+  );
+  const queueAttentionCount = publishJobs.filter(
+    (j) => j.status === 'needs_attention',
+  ).length;
+  const queueActiveCount = publishJobs.filter(
+    (j) =>
+      j.status === 'queued' ||
+      j.status === 'launching' ||
+      j.status === 'uploading' ||
+      j.status === 'waiting_parse' ||
+      j.status === 'filling' ||
+      j.status === 'publishing',
+  ).length;
 
   const navItems: Array<{
     id: NavSection;
@@ -58,6 +95,7 @@ export function Sidebar({
     sublabel: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: string | number;
+    badgeAlert?: boolean;
     shortcut?: string;
   }> = [
     {
@@ -66,6 +104,26 @@ export function Sidebar({
       sublabel: 'Works',
       icon: Film,
       badge: works.length,
+    },
+    {
+      id: 'queue',
+      label: '发布队列',
+      sublabel: 'Publish Queue',
+      icon: Rocket,
+      badge:
+        queueAttentionCount > 0
+          ? `! ${queueAttentionCount}`
+          : queueActiveCount > 0
+            ? queueActiveCount
+            : publishJobs.length || undefined,
+      badgeAlert: queueAttentionCount > 0,
+    },
+    {
+      id: 'accounts',
+      label: '账号矩阵',
+      sublabel: 'Accounts',
+      icon: Users,
+      badge: accounts.length || undefined,
     },
     {
       id: 'templates',
@@ -141,6 +199,137 @@ export function Sidebar({
         </div>
       </div>
 
+      {/* Account Workspace Switcher */}
+      <div className="px-3 pb-2.5 relative">
+        <button
+          type="button"
+          onClick={() => setAccountMenuOpen((v) => !v)}
+          className="w-full flex items-center justify-between gap-2 rounded-xl border border-line bg-surface hover:border-accent/50 px-2.5 py-2 text-left transition-colors"
+          title="切换当前账号工作区（作品、模板、日志严格按账号隔离）"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <span
+              className="h-6 w-6 rounded-lg flex items-center justify-center text-[11px] font-bold text-white shrink-0 shadow-xs"
+              style={{ backgroundColor: activeAccount?.color ?? '#6366F1' }}
+            >
+              {(activeAccount?.name ?? '默').slice(0, 1).toUpperCase()}
+            </span>
+            <span className="min-w-0">
+              <span className="flex items-center gap-1.5">
+                <span className="text-[12.5px] font-semibold text-ink truncate">
+                  {activeAccount?.name ?? '默认账号'}
+                </span>
+                <span
+                  className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                    activeAccountOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                  }`}
+                />
+              </span>
+              <span className="block text-[10px] text-ink-muted truncate">
+                {activeAccountOnline ? 'Chrome 扩展在线' : '独立工作区'}
+              </span>
+            </span>
+          </span>
+          <ChevronDown
+            className={`h-3.5 w-3.5 text-ink-muted shrink-0 transition-transform ${
+              accountMenuOpen ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {accountMenuOpen && (
+          <>
+            <div
+              className="fixed inset-0 z-30"
+              onClick={() => setAccountMenuOpen(false)}
+            />
+            <div className="absolute left-3 right-3 top-[52px] z-40 rounded-xl border border-line bg-surface p-1.5 shadow-popover space-y-1">
+              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                切换账号工作区
+              </div>
+              <div className="max-h-48 overflow-y-auto space-y-0.5">
+                {accounts.map((acc) => {
+                  const selected = acc.id === activeAccountId;
+                  const online = extensionSessions.some(
+                    (s) => s.accountId === acc.id,
+                  );
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveAccountId(acc.id);
+                        setAccountMenuOpen(false);
+                        toast.info(`已切换到「${acc.name}」工作区`);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
+                        selected
+                          ? 'bg-accent-soft text-accent font-medium'
+                          : 'text-ink-secondary hover:bg-subtle hover:text-ink'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="h-4 w-4 rounded flex items-center justify-center text-[9px] font-bold text-white shrink-0"
+                          style={{ backgroundColor: acc.color }}
+                        >
+                          {acc.name.slice(0, 1).toUpperCase()}
+                        </span>
+                        <span className="truncate">{acc.name}</span>
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            online ? 'bg-emerald-500' : 'bg-slate-400/60'
+                          }`}
+                        />
+                        {selected && <Check className="h-3.5 w-3.5" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pt-1 border-t border-line space-y-0.5">
+                {activeAccount && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      void launchAccountBrowser(activeAccount.id)
+                        .then(() =>
+                          toast.success(`已启动「${activeAccount.name}」专属 Chrome`),
+                        )
+                        .catch((err) =>
+                          toast.error(
+                            '启动 Chrome 失败',
+                            err instanceof Error ? err.message : '请重试',
+                          ),
+                        );
+                    }}
+                    className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-[11.5px] text-ink-secondary hover:bg-subtle hover:text-ink"
+                  >
+                    <Chrome className="h-3.5 w-3.5 text-indigo-500" />
+                    <span>启动当前账号 Chrome</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    onSelectSection('accounts');
+                  }}
+                  className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-[11.5px] text-accent hover:bg-accent-soft/70"
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  <span>管理账号矩阵…</span>
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
       {/* Primary New Work CTA + Quick Search */}
       <div className="px-3 pb-3 space-y-2">
         <button
@@ -199,9 +388,11 @@ export function Sidebar({
               {item.badge !== undefined ? (
                 <span
                   className={`tabular-nums rounded-full px-1.5 py-0.5 text-[10.5px] font-medium leading-none ${
-                    active
-                      ? 'bg-accent-soft text-accent'
-                      : 'bg-subtle text-ink-muted'
+                    item.badgeAlert
+                      ? 'bg-amber-500 text-white font-semibold'
+                      : active
+                        ? 'bg-accent-soft text-accent'
+                        : 'bg-subtle text-ink-muted'
                   }`}
                 >
                   {item.badge}

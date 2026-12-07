@@ -97,7 +97,25 @@ async fn pick_media_file(kind: Option<String>) -> Result<Option<String>, String>
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let picked = tokio::task::spawn_blocking(move || {
+            let dialog = match media_kind.as_str() {
+                "cover_4x3" | "cover_landscape" | "cover_portrait" | "image" => rfd::FileDialog::new()
+                    .set_title("选择封面图片")
+                    .add_filter("图片", &["jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"]),
+                _ => rfd::FileDialog::new()
+                    .set_title("选择视频文件")
+                    .add_filter("视频", &["mp4", "mov", "m4v", "mkv", "avi", "flv", "webm", "wmv"]),
+            };
+            dialog.pick_file()
+        })
+        .await
+        .map_err(|e| format!("Failed to open file dialog: {e}"))?;
+        Ok(picked.map(|p| p.to_string_lossy().to_string()))
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = media_kind;
         Ok(None)
@@ -118,7 +136,23 @@ fn copy_text_to_clipboard(text: &str) {
             let _ = child.wait();
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(mut child) = std::process::Command::new("clip")
+            .stdin(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = text;
     }

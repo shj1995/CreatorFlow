@@ -1,0 +1,100 @@
+# Builds the CreatorFlow desktop app for Windows (x64) and macOS (Universal: Apple Silicon + Intel).
+#
+# - Push to main / manual run: builds and uploads the installers as workflow artifacts
+#   (Actions run page -> "Artifacts" at the bottom).
+# - Push a tag like `v0.2.0`: also creates a DRAFT GitHub Release with the installers attached.
+#   Publish it from the Releases page once you have checked it.
+name: Build Desktop (Windows & macOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write # needed to create the draft release on tag pushes
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            artifact: CreatorFlow-windows-x64
+            rust-targets: x86_64-pc-windows-msvc
+            tauri-args: ""
+            bundle-paths: |
+              apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+          - name: macOS Universal
+            os: macos-latest
+            artifact: CreatorFlow-macos-universal
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            tauri-args: --target universal-apple-darwin
+            bundle-paths: |
+              apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4 # version comes from package.json "packageManager"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: ${{ matrix.artifact }}
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared package
+        run: pnpm build:shared
+
+      - name: Build Tauri app
+        id: tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: pnpm tauri
+          args: ${{ matrix.tauri-args }}
+          # Only tag pushes (v*) create a draft release; other runs just build.
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: ${{ startsWith(github.ref, 'refs/tags/v') && format('CreatorFlow {0}', github.ref_name) || '' }}
+          releaseBody: |
+            Windows：下载 `*-setup.exe`（推荐）或 `*.msi` 安装。未做代码签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
+            macOS：下载 `*.dmg`（Apple 芯片和 Intel 通用）。未做 Apple 公证，首次打开请右键 →「打开」，或在「系统设置 → 隐私与安全性」中点「仍要打开」。
+          releaseDraft: true
+          prerelease: false
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bundle-paths }}
+          if-no-files-found: error
+          retention-days: 14

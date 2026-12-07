@@ -62,7 +62,7 @@ const CATEGORIES: Array<{
   {
     id: 'publishing',
     label: '发布与平台默认',
-    subtitle: '话题标签插入位置、默认原创与 5 大平台能力总览',
+    subtitle: '发布队列默认调度、话题标签插入位置、默认原创与 5 大平台能力总览',
     icon: Send,
     group: 'app',
     editable: true,

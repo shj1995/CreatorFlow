@@ -162,8 +162,142 @@ export interface PlatformPublishState {
   lastError?: string | null;
 }
 
+export const DEFAULT_ACCOUNT_ID = "acc-default";
+
+export type ChromeProfileMode = "isolated_dir" | "chrome_profile";
+
+export interface Account {
+  id: string;
+  name: string;
+  color: string;
+  notes?: string;
+  isDefault: boolean;
+  chromeProfileMode: ChromeProfileMode;
+  chromeUserDataDir: string;
+  chromeProfileDirectory?: string | null;
+  enabledPlatforms: PlatformId[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateAccountInput {
+  name: string;
+  color?: string;
+  notes?: string;
+  isDefault?: boolean;
+  chromeProfileMode?: ChromeProfileMode;
+  chromeUserDataDir?: string;
+  chromeProfileDirectory?: string | null;
+  enabledPlatforms?: PlatformId[];
+}
+
+export interface UpdateAccountInput {
+  name?: string;
+  color?: string;
+  notes?: string;
+  isDefault?: boolean;
+  chromeProfileMode?: ChromeProfileMode;
+  chromeUserDataDir?: string;
+  chromeProfileDirectory?: string | null;
+  enabledPlatforms?: PlatformId[];
+}
+
+export interface DetectedChromeProfile {
+  profileDirectory: string;
+  name: string;
+  userName?: string | null;
+}
+
+export interface ConnectedExtensionSession {
+  clientId: string;
+  accountId: string;
+  platform?: PlatformId | null;
+  url?: string;
+  extensionVersion?: string;
+  connectedAt: string;
+  lastSeenAt: string;
+}
+
+export interface LaunchAccountBrowserRequest {
+  urls?: string[];
+  openPairing?: boolean;
+}
+
+export interface LaunchAccountBrowserResponse {
+  ok: boolean;
+  accountId: string;
+  chromeProfileMode: ChromeProfileMode;
+  profilePath: string;
+  pairingUrl: string;
+  launchedUrls: string[];
+  extensionDistPath?: string | null;
+}
+
+export type PublishJobMode = "review" | "auto_publish";
+
+export type PublishDispatchMode = "concurrent" | "staggered";
+
+export type PublishJobStatus =
+  | "queued"
+  | "launching"
+  | "uploading"
+  | "waiting_parse"
+  | "filling"
+  | "ready_to_publish"
+  | "publishing"
+  | "published"
+  | "needs_attention"
+  | "failed"
+  | "cancelled";
+
+export interface PublishJob {
+  id: string;
+  accountId: string;
+  workId: string;
+  workTitle: string;
+  platform: PlatformId;
+  mode: PublishJobMode;
+  dispatchMode: PublishDispatchMode;
+  status: PublishJobStatus;
+  stageMessage: string;
+  attentionReason?: string | null;
+  errorMessage?: string | null;
+  tabId?: number | null;
+  publishedUrl?: string | null;
+  fillReport?: FillReport | null;
+  runAfter?: string | null;
+  staggerSeconds: number;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EnqueuePublishJobsInput {
+  accountId?: string;
+  workIds: string[];
+  platforms?: PlatformId[];
+  mode?: PublishJobMode;
+  dispatchMode?: PublishDispatchMode;
+  staggerSeconds?: number;
+  startAfter?: string | null;
+}
+
+export interface EnqueuePublishJobsResponse {
+  jobs: PublishJob[];
+  skipped: Array<{ workId: string; platform: PlatformId; reason: string }>;
+}
+
+export interface PublishJobsQueryParams {
+  accountId?: string;
+  workId?: string;
+  status?: PublishJobStatus;
+  limit?: number;
+}
+
 export interface Work {
   id: string;
+  accountId?: string;
   externalId?: string | null;
   status: WorkStatus;
   common: WorkCommon;
@@ -175,6 +309,7 @@ export interface Work {
 }
 
 export interface CreateWorkInput {
+  accountId?: string;
   externalId?: string | null;
   status?: WorkStatus;
   common: Partial<WorkCommon> & { title: string };
@@ -184,6 +319,7 @@ export interface CreateWorkInput {
 }
 
 export interface UpdateWorkInput {
+  accountId?: string;
   externalId?: string | null;
   status?: WorkStatus;
   common?: Partial<WorkCommon>;
@@ -194,6 +330,7 @@ export interface UpdateWorkInput {
 
 export interface TemplatePreset {
   id: string;
+  accountId?: string;
   name: string;
   description?: string;
   tags: string[];
@@ -204,6 +341,7 @@ export interface TemplatePreset {
 }
 
 export interface CreateTemplateInput {
+  accountId?: string;
   name: string;
   description?: string;
   tags?: string[];
@@ -212,6 +350,7 @@ export interface CreateTemplateInput {
 }
 
 export interface UpdateTemplateInput {
+  accountId?: string;
   name?: string;
   description?: string;
   tags?: string[];
@@ -263,6 +402,8 @@ export interface PublishingDefaultsSettings {
   tagPlacement: TagPlacement;
   defaultIsOriginal: boolean;
   autoOpenPendingInBackground: boolean;
+  defaultDispatchMode?: PublishDispatchMode;
+  defaultStaggerSeconds?: number;
 }
 
 export interface McpSettings {
@@ -358,6 +499,7 @@ export interface HealthResponse {
 }
 
 export interface WorksQueryParams {
+  accountId?: string;
   q?: string;
   status?: WorkStatus;
   platform?: PlatformId;
@@ -376,6 +518,7 @@ export interface DeleteResponse {
 }
 
 export interface LogsQueryParams {
+  accountId?: string;
   workId?: string;
   platform?: PlatformId;
   limit?: number;
@@ -545,9 +688,57 @@ export type WsEvent =
       timestamp: string;
       payload: {
         clientId?: string;
+        accountId?: string;
         platform?: PlatformId | null;
         url?: string;
         wsClients?: number;
+        disconnected?: boolean;
+      };
+    }
+  | {
+      type: "extension.sessions";
+      timestamp: string;
+      payload: {
+        sessions: ConnectedExtensionSession[];
+      };
+    }
+  | {
+      type: "account.created";
+      timestamp: string;
+      payload: { account: Account };
+    }
+  | {
+      type: "account.updated";
+      timestamp: string;
+      payload: { account: Account };
+    }
+  | {
+      type: "account.deleted";
+      timestamp: string;
+      payload: { id: string };
+    }
+  | {
+      type: "job.created";
+      timestamp: string;
+      payload: { job: PublishJob };
+    }
+  | {
+      type: "job.updated";
+      timestamp: string;
+      payload: { job: PublishJob };
+    }
+  | {
+      type: "job.deleted";
+      timestamp: string;
+      payload: { id: string };
+    }
+  | {
+      type: "job.dispatch";
+      timestamp: string;
+      payload: {
+        job: PublishJob;
+        work: Work;
+        account: Account;
       };
     };
 
@@ -570,7 +761,7 @@ export interface FillContext {
   landscapeCoverAsset?: BinaryAssetPayload | null;
   /** Optional explicit portrait 3:4 cover (used by 抖音竖封面 3:4 / 小红书 / 视频号 / 快手) */
   portraitCoverAsset?: BinaryAssetPayload | null;
-  /** Optional small video binary (<150MB) when options.uploadVideoSmallOnly is enabled */
+  /** Optional small video binary (<512MB) when options.uploadVideoSmallOnly is enabled */
   videoAsset?: BinaryAssetPayload | null;
   /** Per-platform user CSS selector overrides: fieldKey -> CSS selector */
   customSelectors?: Record<string, string>;
@@ -612,7 +803,7 @@ export function createDefaultWorkPlatforms(): WorkPlatforms {
       copyright: "original",
       category: ["科技", "软件应用"],
       allowReprint: false,
-      noWatermark: true,
+      noWatermark: false,
       openSubtitle: false,
       enableChapters: true,
     },
@@ -709,6 +900,8 @@ export function createDefaultPublishingDefaultsSettings(
     tagPlacement: "append_newline",
     defaultIsOriginal: true,
     autoOpenPendingInBackground: false,
+    defaultDispatchMode: "concurrent",
+    defaultStaggerSeconds: 30,
     ...overrides,
   };
 }

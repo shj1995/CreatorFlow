@@ -1823,29 +1823,38 @@ export const bilibiliAdapter: PlatformAdapter = {
       }
 
       // Watermark: live Bilibili has INVERTED `.watermark.setting-content label.bcc-checkbox` ("添加水印 -> 开启")!
-      const noWatermark = resolved.extra.noWatermark as boolean | undefined;
-      if (noWatermark !== undefined) {
-        const liveWatermarkLabel = queryDeep<HTMLElement>(
-          ".watermark.setting-content label.bcc-checkbox",
-          doc,
-        );
-        if (liveWatermarkLabel && isElementVisible(liveWatermarkLabel)) {
-          const wantWatermarkOn = !noWatermark;
-          const ok = await toggleBccCheckbox(liveWatermarkLabel, wantWatermarkOn);
-          if (ok) {
-            applied.push(noWatermark ? "关闭水印(去水印)" : "开启水印");
-          } else {
-            missed.push("添加水印");
-          }
+      // Default `noWatermark` is `false` (keep watermark ON / do NOT enable 自制声明无水印).
+      const noWatermark = (resolved.extra.noWatermark as boolean | undefined) ?? false;
+      const liveWatermarkLabel = queryDeep<HTMLElement>(
+        ".watermark.setting-content label.bcc-checkbox",
+        doc,
+      );
+      if (liveWatermarkLabel && isElementVisible(liveWatermarkLabel)) {
+        const wantWatermarkOn = !noWatermark;
+        const ok = await toggleBccCheckbox(liveWatermarkLabel, wantWatermarkOn);
+        if (ok) {
+          applied.push(noWatermark ? "关闭水印(去水印)" : "开启水印");
         } else {
-          const res = await fillToggleSetting({
+          missed.push("添加水印");
+        }
+      } else {
+        const removeRes = await fillToggleSetting({
+          platform: PLATFORM_ID,
+          labelKeywords: ["去水印", "视频去水印", "关闭水印", "自制声明无水印"],
+          desiredState: noWatermark,
+          doc,
+        });
+        if (removeRes.ok) {
+          applied.push(noWatermark ? "开启去水印" : "保留水印");
+        } else {
+          const addRes = await fillToggleSetting({
             platform: PLATFORM_ID,
-            labelKeywords: ["去水印", "视频去水印", "关闭水印", "水印"],
-            desiredState: noWatermark,
+            labelKeywords: ["添加水印", "开启水印", "视频水印"],
+            desiredState: !noWatermark,
             doc,
           });
-          if (res.ok) {
-            applied.push(noWatermark ? "开启去水印" : "保留水印");
+          if (addRes.ok) {
+            applied.push(noWatermark ? "关闭水印(去水印)" : "开启水印");
           } else {
             missed.push("去水印");
           }

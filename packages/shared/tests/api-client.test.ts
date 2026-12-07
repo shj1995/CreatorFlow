@@ -324,4 +324,86 @@ describe("CreatorFlowApiClient", () => {
     expect(errRes.tools).toEqual([]);
     expect(errRes.error).toContain("MCP HTTP transport is disabled");
   });
+
+  it("sends dispatchMode and staggerSeconds in enqueuePublishJobs payloads", async () => {
+    const receivedBodies: unknown[] = [];
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(url)).toBe("http://127.0.0.1:28650/api/v1/jobs/enqueue");
+      expect(init?.method).toBe("POST");
+      const parsed = JSON.parse(String(init?.body)) as {
+        accountId?: string;
+        workIds: string[];
+        platforms?: string[];
+        mode?: string;
+        dispatchMode?: "concurrent" | "staggered";
+        staggerSeconds?: number;
+      };
+      receivedBodies.push(parsed);
+      const dispatchMode = parsed.dispatchMode ?? (parsed.staggerSeconds ? "staggered" : "concurrent");
+      const now = "2026-12-02T00:00:00Z";
+      return jsonResponse({
+        jobs: (parsed.platforms ?? ["bilibili"]).map((platform, idx) => ({
+          id: `job-${idx + 1}`,
+          accountId: parsed.accountId ?? "acc-default",
+          workId: parsed.workIds[0],
+          workTitle: "测试作品",
+          platform,
+          mode: parsed.mode ?? "review",
+          dispatchMode,
+          status: "queued",
+          stageMessage: "已加入并发队列，等待调度…",
+          staggerSeconds: dispatchMode === "staggered" ? (parsed.staggerSeconds ?? 30) : 0,
+          createdAt: now,
+          updatedAt: now,
+        })),
+        skipped: [],
+      });
+    });
+
+    const client = new CreatorFlowApiClient({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const concurrentRes = await client.enqueuePublishJobs({
+      accountId: "acc-1",
+      workIds: ["w-1"],
+      platforms: ["bilibili", "douyin"],
+      mode: "review",
+      dispatchMode: "concurrent",
+      staggerSeconds: 0,
+    });
+    expect(concurrentRes.jobs).toHaveLength(2);
+    expect(concurrentRes.jobs[0].dispatchMode).toBe("concurrent");
+    expect(concurrentRes.jobs[0].staggerSeconds).toBe(0);
+
+    const staggeredRes = await client.enqueuePublishJobs({
+      accountId: "acc-1",
+      workIds: ["w-1"],
+      platforms: ["xiaohongshu"],
+      mode: "auto_publish",
+      dispatchMode: "staggered",
+      staggerSeconds: 60,
+    });
+    expect(staggeredRes.jobs[0].dispatchMode).toBe("staggered");
+    expect(staggeredRes.jobs[0].staggerSeconds).toBe(60);
+
+    expect(receivedBodies).toEqual([
+      {
+        accountId: "acc-1",
+        workIds: ["w-1"],
+        platforms: ["bilibili", "douyin"],
+        mode: "review",
+        dispatchMode: "concurrent",
+        staggerSeconds: 0,
+      },
+      {
+        accountId: "acc-1",
+        workIds: ["w-1"],
+        platforms: ["xiaohongshu"],
+        mode: "auto_publish",
+        dispatchMode: "staggered",
+        staggerSeconds: 60,
+      },
+    ]);
+  });
 });

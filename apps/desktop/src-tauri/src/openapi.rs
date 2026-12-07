@@ -109,7 +109,9 @@ pub fn openapi_document(port: u16) -> Value {
                             "properties": {
                                 "tagPlacement": { "type": "string", "enum": ["append_newline", "append_inline"] },
                                 "defaultIsOriginal": { "type": "boolean" },
-                                "autoOpenPendingInBackground": { "type": "boolean" }
+                                "autoOpenPendingInBackground": { "type": "boolean" },
+                                "defaultDispatchMode": { "type": "string", "enum": ["concurrent", "staggered"] },
+                                "defaultStaggerSeconds": { "type": "integer", "minimum": 5, "maximum": 3600 }
                             }
                         },
                         "mcp": {

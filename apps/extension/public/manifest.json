@@ -2,14 +2,15 @@
   "manifest_version": 3,
   "name": "CreatorFlow 创流",
   "short_name": "CreatorFlow",
-  "version": "0.1.0",
-  "description": "面向中文视频创作者的多平台发布助手：一键将本地桌面端或外部 API 的作品元数据智能填充至 B站、抖音、小红书、微信视频号、快手。",
+  "version": "0.2.0",
+  "description": "面向中文视频创作者的多平台发布助手：支持多账号隔离与一键/队列智能填充至 B站、抖音、小红书、微信视频号、快手。",
   "permissions": [
     "sidePanel",
     "tabs",
     "storage",
     "activeTab",
-    "scripting"
+    "scripting",
+    "alarms"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",

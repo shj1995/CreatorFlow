@@ -1,3 +1,4 @@
+pub mod chrome;
 pub mod db;
 pub mod error;
 pub mod external_sync;
@@ -6,6 +7,7 @@ pub mod media;
 pub mod media_library;
 pub mod models;
 pub mod openapi;
+pub mod scheduler;
 pub mod server;
 pub mod state;
 
@@ -14,6 +16,7 @@ use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
 use crate::error::{AppError, AppResult};
+use crate::scheduler::spawn_publish_scheduler;
 use crate::server::build_router;
 use crate::state::{AppConfig, AppState};
 
@@ -39,9 +42,12 @@ pub async fn serve_with_listener(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> AppResult<()> {
+    let scheduler_handle = spawn_publish_scheduler(state.clone());
     let app = build_router(state);
-    axum::serve(listener, app)
+    let res = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|e| AppError::Internal(format!("HTTP server error: {e}")))
+        .map_err(|e| AppError::Internal(format!("HTTP server error: {e}")));
+    scheduler_handle.abort();
+    res
 }

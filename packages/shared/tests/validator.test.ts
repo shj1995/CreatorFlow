@@ -156,4 +156,18 @@ describe("validator", () => {
     expect(disabledXhs.errors).toHaveLength(0);
     expect(disabledXhs.infos.some((i) => i.code === "CHAPTERS_DISABLED")).toBe(true);
   });
+
+  it("enforces Kuaishou max 4 tags limit in validation warnings", () => {
+    const work = makeValidWork();
+    work.common.tags = ["标签1", "标签2", "标签3", "标签4"];
+    const fourTags = validateWorkForPlatform(work, "kuaishou", fixedNow);
+    expect(fourTags.warnings.some((w) => w.code === "TAGS_OVER_LIMIT")).toBe(false);
+
+    work.common.tags = ["标签1", "标签2", "标签3", "标签4", "标签5"];
+    const fiveTags = validateWorkForPlatform(work, "kuaishou", fixedNow);
+    expect(fiveTags.warnings.some((w) => w.code === "TAGS_OVER_LIMIT")).toBe(true);
+    expect(
+      fiveTags.warnings.find((w) => w.code === "TAGS_OVER_LIMIT")?.message,
+    ).toContain("最多支持 4 个标签");
+  });
 });

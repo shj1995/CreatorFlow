@@ -905,9 +905,10 @@ function BilibiliFields({
           label="开启分段看点"
         />
         <Switch
-          checked={config.noWatermark ?? true}
+          checked={config.noWatermark ?? false}
           onChange={(v) => onChange({ noWatermark: v })}
           label="自制声明无水印"
+          description="开启后将关闭 B站「添加水印」（默认关闭，保留水印）"
         />
         <Switch
           checked={config.allowReprint ?? false}
@@ -1405,7 +1406,7 @@ function KuaishouFields({
       </div>
 
       <div>
-        <label className="cf-label">快手话题覆盖（可选，最多 5 个）</label>
+        <label className="cf-label">快手话题覆盖（可选，最多 4 个）</label>
         <TagsInput
           compact
           tags={config.tagsOverride ?? []}

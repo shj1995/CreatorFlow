@@ -2,6 +2,7 @@ import {
   createDefaultExternalFieldMapping,
   PLATFORM_IDS,
   PLATFORM_RULES,
+  type Account,
   type CustomSelectorsMap,
   type ExternalFieldMapping,
   type FillOptions,
@@ -89,6 +90,22 @@ export const OptionsApp: React.FC = () => {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<HealthCheckResult | null>(null);
   const [syncingSelectors, setSyncingSelectors] = useState(false);
+  const [localAccounts, setLocalAccounts] = useState<Account[]>([]);
+  const [loadingAccounts, setLoadingAccounts] = useState(false);
+
+  const loadLocalAccounts = async () => {
+    setLoadingAccounts(true);
+    try {
+      const res = await sendBackgroundMessage({ type: "BG_LIST_ACCOUNTS" });
+      if (res.ok) {
+        setLocalAccounts(res.data);
+      }
+    } catch {
+      // ignore if desktop server offline
+    } finally {
+      setLoadingAccounts(false);
+    }
+  };
 
   const [extraHeadersText, setExtraHeadersText] = useState("{}");
   const [extraHeadersError, setExtraHeadersError] = useState<string | null>(null);
@@ -104,6 +121,9 @@ export const OptionsApp: React.FC = () => {
       setExtraHeadersText(JSON.stringify(s.externalApi.headers ?? {}, null, 2));
       setSelectorJsonText(JSON.stringify(s.customSelectors ?? {}, null, 2));
       setLoaded(true);
+      if (s.mode === "local") {
+        void loadLocalAccounts();
+      }
     });
   }, []);
 
@@ -477,6 +497,92 @@ export const OptionsApp: React.FC = () => {
                   placeholder="留空表示免密访问本机 API"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
                 />
+              </div>
+
+              {/* Multi-Account Binding & Background Queue Runner */}
+              <div className="sm:col-span-2 rounded-xl border border-indigo-200/70 bg-indigo-50/40 p-4 dark:border-indigo-500/20 dark:bg-indigo-500/5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      当前 Chrome 窗口绑定的账号工作区
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      每个独立 Chrome Profile 绑定一个账号后，侧边栏仅展示该账号作品，桌面端发布队列也只会调度到对应的 Chrome 窗口。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadLocalAccounts()}
+                    disabled={loadingAccounts}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:border-indigo-400 hover:text-indigo-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    {loadingAccounts ? "刷新中..." : "刷新账号列表"}
+                  </button>
+                </div>
+
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      绑定账号
+                    </label>
+                    <select
+                      value={settings.accountId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const matched = localAccounts.find((a) => a.id === nextId);
+                        setSettings((s) => ({
+                          ...s,
+                          accountId: nextId,
+                          accountName: matched?.name ?? s.accountName,
+                        }));
+                      }}
+                      className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900"
+                    >
+                      {localAccounts.length === 0 ? (
+                        <option value={settings.accountId}>
+                          {settings.accountName} ({settings.accountId})
+                        </option>
+                      ) : (
+                        <>
+                          {!localAccounts.some((a) => a.id === settings.accountId) && (
+                            <option value={settings.accountId}>
+                              {settings.accountName} ({settings.accountId})
+                            </option>
+                          )}
+                          {localAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.name} ({acc.id})
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="flex items-end">
+                    <label className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900">
+                      <div>
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                          接收桌面端自动发布队列
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                          保持轻量 WebSocket 心跳以执行本账号队列任务
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.enableBackgroundRunner}
+                        onChange={(e) =>
+                          setSettings((s) => ({
+                            ...s,
+                            enableBackgroundRunner: e.target.checked,
+                          }))
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
           ) : (

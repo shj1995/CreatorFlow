@@ -756,4 +756,105 @@ describe("bilibiliAdapter", () => {
     expect(res.chapters[1].title.length).toBeLessThanOrEqual(16);
     expect(res.text).toBe("00:00 开场\n00:10 这是一段超过十六个字符的长章节标");
   });
+
+  it("defaults noWatermark to false (keeps watermark ON and never enables 自制声明无水印 by default) on both live 2026 and legacy DOMs", async () => {
+    // 1. Live 2026 Bilibili DOM (`.watermark.setting-content label.bcc-checkbox`)
+    const live = mountBilibili2026LiveDom(document);
+    expect(live.state.watermarkEnabled).toBe(true);
+
+    const baseWork = createTestWork();
+    const defaultWork = createTestWork({
+      platforms: {
+        ...baseWork.platforms,
+        bilibili: {
+          ...baseWork.platforms.bilibili,
+          activityTag: undefined,
+        },
+      },
+    });
+    delete defaultWork.platforms.bilibili.noWatermark;
+
+    const liveReport = await bilibiliAdapter.fill({
+      work: defaultWork,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillChapters: false,
+        fillSchedule: false,
+        fillOriginal: true,
+        fillExtra: true,
+      }),
+      doc: document,
+    });
+
+    const liveInteractions = liveReport.steps.find((s) => s.step === "interactions");
+    expect(liveInteractions?.status).toBe("success");
+    expect(liveInteractions?.message).toContain("开启水印");
+    expect(liveInteractions?.message).not.toContain("关闭水印");
+    expect(live.state.watermarkEnabled).toBe(true);
+
+    // If watermark checkbox was previously unchecked, explicit noWatermark=false turns it back ON
+    document.querySelector<HTMLElement>(".watermark.setting-content label.bcc-checkbox")!.click();
+    expect(live.state.watermarkEnabled).toBe(false);
+
+    const explicitFalseWork = createTestWork({
+      platforms: {
+        ...baseWork.platforms,
+        bilibili: {
+          ...baseWork.platforms.bilibili,
+          noWatermark: false,
+          activityTag: undefined,
+        },
+      },
+    });
+
+    await bilibiliAdapter.fill({
+      work: explicitFalseWork,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillChapters: false,
+        fillSchedule: false,
+        fillOriginal: false,
+        fillExtra: true,
+      }),
+      doc: document,
+    });
+    expect(live.state.watermarkEnabled).toBe(true);
+
+    // 2. Legacy Bilibili DOM (`去水印` checkbox pre-checked should be turned OFF when noWatermark is omitted)
+    document.body.innerHTML = "";
+    const domState = mountBilibiliDom(document);
+    const legacyCheckbox = Array.from(document.querySelectorAll<HTMLLabelElement>("label")).find((l) =>
+      l.textContent?.includes("去水印"),
+    )?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(legacyCheckbox).toBeTruthy();
+    legacyCheckbox!.click();
+    expect(domState.toggles.noWatermark).toBe(true);
+
+    const legacyReport = await bilibiliAdapter.fill({
+      work: defaultWork,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillChapters: false,
+        fillSchedule: false,
+        fillOriginal: false,
+        fillExtra: true,
+      }),
+      doc: document,
+    });
+
+    const legacyInteractions = legacyReport.steps.find((s) => s.step === "interactions");
+    expect(legacyInteractions?.status).toBe("success");
+    expect(legacyInteractions?.message).toContain("保留水印");
+    expect(domState.toggles.noWatermark).toBe(false);
+    expect(domState.publishClicks).toBe(0);
+  });
 });

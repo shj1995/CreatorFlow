@@ -9,6 +9,10 @@ import { base64ToUint8Array } from "../shared/binary";
 import type { ContentRequest, SerializedBinaryAsset } from "../shared/messages";
 import { getAdapter, getAdapterForUrl } from "./adapters/registry";
 import { fillSmallVideoUpload } from "./adapters/shared";
+import {
+  executeOptInPublishClick,
+  inspectPlatformPageState,
+} from "./core/automation-probes";
 import { inspectPageDiagnostics, runStep } from "./core/dom-engine";
 
 declare global {
@@ -26,11 +30,91 @@ function decodeAsset(asset?: SerializedBinaryAsset | null): BinaryAssetPayload |
   };
 }
 
+interface PendingVideoTransfer {
+  fileName: string;
+  mimeType: string;
+  totalBytes: number;
+  chunks: Uint8Array[];
+  createdAt: number;
+}
+
+const pendingVideoTransfers = new Map<string, PendingVideoTransfer>();
+
+function pruneStaleVideoTransfers(): void {
+  const cutoff = Date.now() - 5 * 60 * 1000;
+  for (const [id, session] of pendingVideoTransfers.entries()) {
+    if (session.createdAt < cutoff) {
+      session.chunks.length = 0;
+      pendingVideoTransfers.delete(id);
+    }
+  }
+}
+
+function consumeTransferredVideoFile(transferId?: string): File | null {
+  if (!transferId) return null;
+  const session = pendingVideoTransfers.get(transferId);
+  if (!session) return null;
+  pendingVideoTransfers.delete(transferId);
+  const parts = session.chunks.map((c) => {
+    // Pass exact backing slice to File constructor without concatenating all chunks into one buffer
+    return c.byteOffset === 0 && c.byteLength === c.buffer.byteLength
+      ? (c.buffer as ArrayBuffer)
+      : (c.buffer.slice(c.byteOffset, c.byteOffset + c.byteLength) as ArrayBuffer);
+  });
+  session.chunks.length = 0;
+  return new File(parts, session.fileName, {
+    type: session.mimeType || "video/mp4",
+    lastModified: Date.now(),
+  });
+}
+
 if (!window.__CREATORFLOW_CONTENT_LOADED__) {
   window.__CREATORFLOW_CONTENT_LOADED__ = true;
 
   chrome.runtime.onMessage.addListener((message: ContentRequest, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") {
+      return false;
+    }
+
+    if (message.type === "VIDEO_TRANSFER_START") {
+      pruneStaleVideoTransfers();
+      pendingVideoTransfers.set(message.transferId, {
+        fileName: message.fileName,
+        mimeType: message.mimeType,
+        totalBytes: message.totalBytes,
+        chunks: [],
+        createdAt: Date.now(),
+      });
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === "VIDEO_TRANSFER_CHUNK") {
+      const session = pendingVideoTransfers.get(message.transferId);
+      if (!session) {
+        sendResponse({ ok: false, error: "视频分片传输会话不存在或已过期" });
+        return false;
+      }
+      try {
+        session.chunks.push(base64ToUint8Array(message.base64));
+        sendResponse({ ok: true });
+      } catch (err) {
+        pendingVideoTransfers.delete(message.transferId);
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    }
+
+    if (message.type === "VIDEO_TRANSFER_ABORT") {
+      const session = pendingVideoTransfers.get(message.transferId);
+      if (session) {
+        session.chunks.length = 0;
+        pendingVideoTransfers.delete(message.transferId);
+      }
+      sendResponse({ ok: true });
       return false;
     }
 
@@ -67,9 +151,35 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
       return false;
     }
 
+    if (message.type === "CHECK_PAGE_STATE") {
+      try {
+        const state = inspectPlatformPageState(message.platform, document);
+        sendResponse({ ok: true, state });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    }
+
+    if (message.type === "EXECUTE_PUBLISH_CLICK") {
+      executeOptInPublishClick(message.platform, document)
+        .then((result) => sendResponse({ ok: true, result }))
+        .catch((err) => {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      return true;
+    }
+
     if (message.type === "EXECUTE_UPLOAD_VIDEO") {
       const run = async () => {
-        const ctx: FillContext = {
+        const videoFile = consumeTransferredVideoFile(message.videoTransferId);
+        const ctx: FillContext & { videoFile?: File | null } = {
           work: message.work,
           options: {
             ...createDefaultFillOptions(),
@@ -84,6 +194,7 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
             uploadVideoSmallOnly: true,
           },
           videoAsset: decodeAsset(message.videoAsset),
+          videoFile,
           customSelectors: message.customSelectors,
           doc: document,
         };
@@ -121,7 +232,8 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
           throw new Error(`未找到平台适配器: ${message.platform}`);
         }
 
-        const ctx: FillContext = {
+        const videoFile = consumeTransferredVideoFile(message.videoTransferId);
+        const ctx: FillContext & { videoFile?: File | null } = {
           work: message.work,
           options: message.options,
           coverAsset: decodeAsset(message.coverAsset),
@@ -129,6 +241,7 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
           landscapeCoverAsset: decodeAsset(message.landscapeCoverAsset),
           portraitCoverAsset: decodeAsset(message.portraitCoverAsset),
           videoAsset: decodeAsset(message.videoAsset),
+          videoFile,
           customSelectors: message.customSelectors,
           doc: document,
           onStepProgress: (step: FillStepResult) => {

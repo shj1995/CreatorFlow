@@ -11,6 +11,7 @@ import React from "react";
 interface StepLogPanelProps {
   running: boolean;
   runningLabel?: string;
+  uploadProgress?: number | null;
   steps: FillStepResult[];
   report: FillReport | null;
   warnings: string[];
@@ -19,6 +20,7 @@ interface StepLogPanelProps {
 export const StepLogPanel: React.FC<StepLogPanelProps> = ({
   running,
   runningLabel,
+  uploadProgress,
   steps,
   report,
   warnings,
@@ -29,11 +31,16 @@ export const StepLogPanel: React.FC<StepLogPanelProps> = ({
 
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-      <div className="mb-2 flex items-center justify-between">
-        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
-          {running && <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />}
-          <span>{running ? (runningLabel ?? "正在执行智能填充...") : "执行日志"}</span>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+          {running && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-500" />}
+          <span className="truncate">{running ? (runningLabel ?? "正在执行智能填充...") : "执行日志"}</span>
         </div>
+        {running && typeof uploadProgress === "number" && (
+          <span className="shrink-0 font-mono text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+            {Math.round(uploadProgress)}%
+          </span>
+        )}
         {report && !running && (
           <div className="flex items-center gap-2 text-[11px] font-medium">
             <span className="text-emerald-600 dark:text-emerald-400">

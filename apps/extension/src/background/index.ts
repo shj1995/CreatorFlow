@@ -11,11 +11,13 @@ import {
   checkApiHealth,
   fetchLocalAppSettings,
   getWorkById,
+  listLocalAccounts,
   listWorks,
   prepareFillAssets,
   pushLocalCustomSelectors,
   revealVideoInFinder,
   saveFillLog,
+  streamWorkVideoToTab,
   updatePublishState,
 } from "../shared/api-gateway";
 import type {
@@ -23,12 +25,20 @@ import type {
   BackgroundRequest,
   BroadcastEvent,
   ContentRequest,
+  PipelineStage,
+  VideoUploadPhase,
 } from "../shared/messages";
 import {
   getExtensionSettings,
   onExtensionSettingsChanged,
   saveExtensionSettings,
 } from "../shared/storage";
+import {
+  AccountRunnerController,
+  handlePairingTabIfMatched,
+  RUNNER_KEEPALIVE_ALARM,
+} from "./runner";
+import { runUploadThenWaitForReady } from "./upload-wait";
 
 const SIDEPANEL_PATH = "sidepanel.html";
 
@@ -235,6 +245,47 @@ async function inspectActiveTab(): Promise<ActiveTabInfo> {
   };
 }
 
+const runner = new AccountRunnerController({
+  sendToTabWithInjection,
+  broadcastEvent,
+  syncSidePanelForTab,
+  inspectActiveTab: async () => {
+    const info = await inspectActiveTab();
+    return { platform: info.platform, url: info.url };
+  },
+});
+
+interface SidePanelPipelineRun {
+  tabId: number;
+  runId: string;
+  platform: PlatformId;
+  abortController: AbortController;
+  skipWaitController: AbortController;
+}
+
+const activeSidePanelPipelines = new Map<number, SidePanelPipelineRun>();
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const existing = activeSidePanelPipelines.get(tabId);
+  if (existing && !existing.abortController.signal.aborted) {
+    existing.abortController.abort();
+  }
+});
+
+async function scanOpenPairingTabs(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (typeof tab.id === "number" && tab.url) {
+        const matched = await handlePairingTabIfMatched(tab.id, tab.url, runner);
+        if (matched) break;
+      }
+    }
+  } catch {
+    // Ignore tab query errors
+  }
+}
+
 // Configure Side Panel to open directly when clicking toolbar icon, and enforce per-site auto-hide
 async function initSidePanelBehavior(): Promise<void> {
   try {
@@ -245,6 +296,8 @@ async function initSidePanelBehavior(): Promise<void> {
     // Ignore on Chrome builds lacking setPanelBehavior
   }
   await syncAllTabsSidePanel();
+  await scanOpenPairingTabs();
+  await runner.syncWithSettings(false);
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -255,12 +308,19 @@ chrome.runtime.onStartup.addListener(() => {
   void initSidePanelBehavior();
 });
 
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name === RUNNER_KEEPALIVE_ALARM) {
+    void runner.syncWithSettings(false);
+  }
+});
+
 // Ensure existing tabs are synced even after service worker restarts
 void initSidePanelBehavior();
 
-// Re-sync all open tabs immediately if the user toggles autoHideSidePanel in Options
+// Re-sync all open tabs & background runner WS immediately when settings change in Options or /pair
 onExtensionSettingsChanged((next) => {
   void syncAllTabsSidePanel(next.autoHideSidePanel);
+  void runner.syncWithSettings(false);
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
@@ -297,6 +357,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!changeInfo.url && changeInfo.status !== "complete") return;
   const url = changeInfo.url ?? tab.url ?? tab.pendingUrl;
   await Promise.all([updateBadgeForTab(tabId, url), syncSidePanelForTab(tabId, url)]);
+  if (changeInfo.status === "complete") {
+    void handlePairingTabIfMatched(tabId, url, runner);
+  }
   if (tab.active) {
     const { platform, isUploadPage } = detectPlatformLoose(url);
     broadcastEvent({
@@ -313,87 +376,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
-// Event-driven Side Panel heartbeat + optional Local WS presence:
-// ONLY active while Side Panel is open -> zero timers / zero WebSockets / zero idle RAM when closed!
+// Event-driven Side Panel heartbeat: shares the singleton AccountRunnerController WebSocket
+// so each Chrome Profile maintains exactly ONE account-bound WS connection.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "sidepanel-heartbeat") return;
 
-  let ws: WebSocket | null = null;
   let closed = false;
-  const clientId = `ext-${Date.now().toString(36)}`;
-
-  const closeWs = () => {
-    if (ws) {
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
-      ws = null;
-    }
-  };
-
-  const sendWsHeartbeat = async () => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    try {
-      const tab = await inspectActiveTab();
-      ws.send(
-        JSON.stringify({
-          type: "extension.heartbeat",
-          timestamp: new Date().toISOString(),
-          payload: {
-            clientId,
-            platform: tab.platform,
-            url: tab.url,
-          },
-        }),
-      );
-    } catch {
-      // ignore transient send errors
-    }
-  };
-
-  const ensureLocalWs = (localApiUrl: string, localApiKey: string) => {
-    if (closed || typeof WebSocket === "undefined") return;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-    try {
-      const wsBase = localApiUrl.trim().replace(/\/+$/, "").replace(/^http/i, "ws");
-      const wsUrl = localApiKey.trim()
-        ? `${wsBase}/ws?token=${encodeURIComponent(localApiKey.trim())}`
-        : `${wsBase}/ws`;
-      const socket = new WebSocket(wsUrl);
-      ws = socket;
-
-      socket.onopen = () => {
-        void sendWsHeartbeat();
-      };
-      socket.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(String(ev.data)) as { type?: string };
-          if (
-            parsed.type === "work.created" ||
-            parsed.type === "work.updated" ||
-            parsed.type === "work.deleted" ||
-            parsed.type === "publish.updated"
-          ) {
-            broadcastEvent({ type: "REMOTE_DATA_CHANGED", eventType: parsed.type });
-          }
-        } catch {
-          // ignore non-JSON frames
-        }
-      };
-      socket.onerror = () => {
-        closeWs();
-      };
-      socket.onclose = () => {
-        if (ws === socket) ws = null;
-      };
-    } catch {
-      ws = null;
-    }
-  };
 
   const pingNow = async () => {
     if (closed) return;
@@ -402,11 +390,9 @@ chrome.runtime.onConnect.addListener((port) => {
     broadcastEvent({ type: "HEALTH_STATUS_UPDATE", result });
 
     if (settings.mode === "local" && result.ok) {
-      ensureLocalWs(settings.localApiUrl, settings.localApiKey);
-      await sendWsHeartbeat();
-    } else {
-      closeWs();
+      await runner.syncWithSettings(false);
     }
+    broadcastEvent({ type: "RUNNER_STATUS_UPDATE", status: runner.getStatus() });
   };
 
   void pingNow();
@@ -417,7 +403,6 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     closed = true;
     clearInterval(timer);
-    closeWs();
   });
 });
 
@@ -798,8 +783,21 @@ async function handleMessage(
         const settings = await getExtensionSettings();
         const assets = await prepareFillAssets(settings, request.work, request.platform, {
           uploadCover: request.options.uploadCover,
-          uploadVideoSmallOnly: request.options.uploadVideoSmallOnly,
+          uploadVideoSmallOnly: false,
         });
+        const warnings = [...assets.warnings];
+
+        let videoTransferId: string | undefined;
+        if (request.options.uploadVideoSmallOnly) {
+          const streamed = await streamWorkVideoToTab(settings, request.work, (msg) =>
+            sendToTabWithInjection(request.tabId, msg),
+          );
+          if (streamed.ok) {
+            videoTransferId = streamed.transferId;
+          } else {
+            warnings.push(streamed.warning);
+          }
+        }
 
         // Merge local desktop custom selectors & publishing defaults (if reachable) under extension overrides
         let mergedPlatformSelectors: Record<string, string> = {
@@ -842,7 +840,8 @@ async function handleMessage(
           fourByThreeCoverAsset: assets.fourByThreeCoverAsset,
           landscapeCoverAsset: assets.landscapeCoverAsset,
           portraitCoverAsset: assets.portraitCoverAsset,
-          videoAsset: assets.videoAsset,
+          videoAsset: null,
+          videoTransferId,
           customSelectors: mergedPlatformSelectors,
         });
 
@@ -872,7 +871,7 @@ async function handleMessage(
           // Best-effort writeback
         }
 
-        return { ok: true, data: { report, warnings: assets.warnings } };
+        return { ok: true, data: { report, warnings } };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
@@ -881,10 +880,16 @@ async function handleMessage(
     case "BG_UPLOAD_VIDEO": {
       try {
         const settings = await getExtensionSettings();
-        const assets = await prepareFillAssets(settings, request.work, request.platform, {
-          uploadCover: false,
-          uploadVideoSmallOnly: true,
-        });
+        const warnings: string[] = [];
+        const streamed = await streamWorkVideoToTab(settings, request.work, (msg) =>
+          sendToTabWithInjection(request.tabId, msg),
+        );
+        let videoTransferId: string | undefined;
+        if (streamed.ok) {
+          videoTransferId = streamed.transferId;
+        } else {
+          warnings.push(streamed.warning);
+        }
 
         let mergedPlatformSelectors: Record<string, string> = {
           ...(settings.customSelectors[request.platform] ?? {}),
@@ -910,7 +915,8 @@ async function handleMessage(
           type: "EXECUTE_UPLOAD_VIDEO",
           work: request.work,
           platform: request.platform,
-          videoAsset: assets.videoAsset,
+          videoAsset: null,
+          videoTransferId,
           customSelectors: mergedPlatformSelectors,
         });
 
@@ -918,10 +924,250 @@ async function handleMessage(
           return { ok: false, error: response.error };
         }
 
-        return { ok: true, data: { step: response.step, warnings: assets.warnings } };
+        return { ok: true, data: { step: response.step, warnings } };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
+    }
+
+    case "BG_UPLOAD_AND_FILL": {
+      const { tabId, work, platform } = request;
+      if (activeSidePanelPipelines.has(tabId)) {
+        return { ok: false, error: "当前标签页已有上传并填充任务正在执行中" };
+      }
+
+      const runId =
+        request.runId?.trim() || `sp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const abortController = new AbortController();
+      const skipWaitController = new AbortController();
+      const pipelineRun: SidePanelPipelineRun = {
+        tabId,
+        runId,
+        platform,
+        abortController,
+        skipWaitController,
+      };
+      activeSidePanelPipelines.set(tabId, pipelineRun);
+
+      const emitStage = (
+        stage: PipelineStage,
+        message: string,
+        extra?: {
+          uploadProgress?: number | null;
+          uploadPhase?: VideoUploadPhase;
+          canSkipWait?: boolean;
+        },
+      ) => {
+        broadcastEvent({
+          type: "PIPELINE_STAGE_UPDATE",
+          tabId,
+          runId,
+          platform,
+          stage,
+          message,
+          uploadProgress: extra?.uploadProgress,
+          uploadPhase: extra?.uploadPhase,
+          canSkipWait: extra?.canSkipWait,
+        });
+      };
+
+      try {
+        const settings = await getExtensionSettings();
+
+        let mergedPlatformSelectors: Record<string, string> = {
+          ...(settings.customSelectors[platform] ?? {}),
+        };
+        let desktopTagPlacement: TagPlacement | undefined;
+        if (settings.mode === "local") {
+          try {
+            const remoteAppSettings = await fetchLocalAppSettings(settings);
+            const remoteSelectors = remoteAppSettings?.customSelectors;
+            if (remoteSelectors?.[platform]) {
+              mergedPlatformSelectors = {
+                ...remoteSelectors[platform],
+                ...mergedPlatformSelectors,
+              };
+            }
+            desktopTagPlacement = remoteAppSettings?.publishingDefaults?.tagPlacement;
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        // Step 1: Upload video (if idle) & wait for platform upload/cover completion
+        const waitOutcome = await runUploadThenWaitForReady({
+          tabId,
+          platform,
+          work,
+          settings,
+          customSelectors: mergedPlatformSelectors,
+          sendToTab: sendToTabWithInjection,
+          signal: abortController.signal,
+          skipWaitSignal: skipWaitController.signal,
+          onStage: (ev) => {
+            emitStage(ev.stage, ev.message, {
+              uploadProgress: ev.uploadProgress,
+              uploadPhase: ev.uploadPhase,
+              canSkipWait: ev.canSkipWait,
+            });
+          },
+        });
+
+        if (waitOutcome.outcome === "cancelled") {
+          emitStage("cancelled", waitOutcome.stageMessage, { canSkipWait: false });
+          return {
+            ok: true,
+            data: {
+              warnings: [],
+              outcome: "cancelled",
+              message: waitOutcome.stageMessage,
+            },
+          };
+        }
+
+        if (waitOutcome.outcome === "failed") {
+          emitStage("error", waitOutcome.errorMessage, { canSkipWait: false });
+          return {
+            ok: true,
+            data: {
+              warnings: [waitOutcome.errorMessage],
+              outcome: "failed",
+              message: waitOutcome.stageMessage,
+              attentionReason: waitOutcome.errorMessage,
+            },
+          };
+        }
+
+        if (waitOutcome.outcome === "needs_attention") {
+          emitStage("needs_attention", waitOutcome.attentionReason, { canSkipWait: false });
+          return {
+            ok: true,
+            data: {
+              warnings: [waitOutcome.attentionReason],
+              outcome: "needs_attention",
+              message: waitOutcome.stageMessage,
+              attentionReason: waitOutcome.attentionReason,
+            },
+          };
+        }
+
+        // Step 2: Run full Smart Metadata Fill (never re-uploads video)
+        const baseOptions = request.options ?? settings.fillOptions;
+        const effectiveOptions = {
+          ...baseOptions,
+          uploadVideoSmallOnly: false,
+          tagPlacement:
+            (settings.tagPlacementOverridden
+              ? baseOptions.tagPlacement
+              : (desktopTagPlacement ?? baseOptions.tagPlacement)) ?? "append_newline",
+        };
+
+        emitStage(
+          "filling",
+          waitOutcome.skippedWait
+            ? `已跳过等待，正在填写 ${PLATFORM_RULES[platform].shortName} 资料…`
+            : `视频已上传完成，正在智能填充 ${PLATFORM_RULES[platform].shortName} 封面、标题、简介、标签与章节…`,
+          { uploadPhase: "ready", uploadProgress: 100, canSkipWait: false },
+        );
+
+        const assets = await prepareFillAssets(settings, work, platform, {
+          uploadCover: effectiveOptions.uploadCover,
+          uploadVideoSmallOnly: false,
+        });
+        const warnings = [...assets.warnings];
+
+        if (abortController.signal.aborted) {
+          emitStage("cancelled", "任务已取消", { canSkipWait: false });
+          return {
+            ok: true,
+            data: { warnings, outcome: "cancelled", message: "任务已取消" },
+          };
+        }
+
+        const response = await sendToTabWithInjection<
+          { ok: true; report: FillReport } | { ok: false; error: string }
+        >(tabId, {
+          type: "EXECUTE_FILL",
+          runId,
+          work,
+          platform,
+          options: effectiveOptions,
+          coverAsset: assets.coverAsset,
+          fourByThreeCoverAsset: assets.fourByThreeCoverAsset,
+          landscapeCoverAsset: assets.landscapeCoverAsset,
+          portraitCoverAsset: assets.portraitCoverAsset,
+          videoAsset: null,
+          customSelectors: mergedPlatformSelectors,
+        });
+
+        if (!response.ok) {
+          emitStage("error", response.error, { canSkipWait: false });
+          return { ok: false, error: response.error };
+        }
+
+        const report = response.report;
+        const currentState = work.publishStates[platform];
+        const nextStatus =
+          currentState?.status === "published"
+            ? "published"
+            : report.errorCount > 0 && report.successCount === 0
+              ? "failed"
+              : "filled";
+        const firstError = report.steps.find((s) => s.status === "error")?.message ?? null;
+
+        try {
+          await updatePublishState(settings, work.id, platform, {
+            status: nextStatus,
+            lastFilledAt: report.finishedAt,
+            lastError: firstError,
+            fillReport: report,
+          });
+        } catch {
+          // Best-effort writeback
+        }
+
+        emitStage(
+          "done",
+          `智能填充完成（${report.successCount} 成功 · ${report.warningCount} 警告 · ${report.errorCount} 失败）`,
+          { uploadPhase: "ready", uploadProgress: 100, canSkipWait: false },
+        );
+
+        return {
+          ok: true,
+          data: {
+            report,
+            warnings,
+            outcome: "done",
+            message: "视频上传与智能填充已完成",
+          },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitStage("error", msg, { canSkipWait: false });
+        return { ok: false, error: msg };
+      } finally {
+        if (activeSidePanelPipelines.get(tabId)?.runId === runId) {
+          activeSidePanelPipelines.delete(tabId);
+        }
+      }
+    }
+
+    case "BG_CANCEL_UPLOAD_AND_FILL": {
+      const existing = activeSidePanelPipelines.get(request.tabId);
+      if (existing && !existing.abortController.signal.aborted) {
+        existing.abortController.abort();
+        return { ok: true, data: { cancelled: true } };
+      }
+      return { ok: true, data: { cancelled: false } };
+    }
+
+    case "BG_SKIP_UPLOAD_WAIT": {
+      const existing = activeSidePanelPipelines.get(request.tabId);
+      if (existing && !existing.skipWaitController.signal.aborted) {
+        existing.skipWaitController.abort();
+        return { ok: true, data: { skipped: true } };
+      }
+      return { ok: true, data: { skipped: false } };
     }
 
     case "BG_FILL_BILIBILI_CHAPTERS": {
@@ -975,6 +1221,20 @@ async function handleMessage(
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
+    }
+
+    case "BG_LIST_ACCOUNTS": {
+      try {
+        const settings = await getExtensionSettings();
+        const data = await listLocalAccounts(settings);
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case "BG_GET_RUNNER_STATUS": {
+      return runner.getStatus();
     }
 
     default:

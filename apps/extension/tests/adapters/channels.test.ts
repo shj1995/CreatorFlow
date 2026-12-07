@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { countGraphemes } from "@creatorflow/shared";
 import { channelsAdapter } from "../../src/content/adapters/channels";
+import { inspectPlatformPageState } from "../../src/content/core/automation-probes";
 import { setDomEngineFastMode } from "../../src/content/core/dom-engine";
 import {
   createDummyImageAsset,
@@ -668,6 +669,90 @@ describe("channelsAdapter (微信视频号)", () => {
     expect(live.state.verticalCoverFile).toBe("wx-3x4.png");
     expect(live.state.horizonCoverFile).toBe("wx-4x3.jpg");
     expect(live.state.directEditClicks).toBe(1);
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it("Issue #2 regression: ignores pre-mounted hidden '管理员本人验证' modal in Wujie Shadow DOM so probe reports idle/ready and full video+metadata fill succeeds cleanly", async () => {
+    const live = mountChannels2026WujieDom(document, { coverPreviewReady: false });
+
+    // Inject the exact live WeChat Channels hidden admin-verify modal inside <wujie-app>.shadowRoot
+    const hiddenVerify = document.createElement("div");
+    hiddenVerify.className = "finder-common-dialog admin-verify-dialog";
+    hiddenVerify.innerHTML = `
+      <div class="weui-desktop-dialog__wrp" style="display: none;">
+        <div class="weui-desktop-dialog">
+          <div class="weui-desktop-dialog__hd"><h3 class="weui-desktop-dialog__title">管理员本人验证</h3></div>
+          <div class="weui-desktop-dialog__bd">为保障账号安全，需管理员扫码验证通过后可继续发表作品 使用手机微信</div>
+        </div>
+      </div>
+    `;
+    live.sr.querySelector(".channels-app")!.appendChild(hiddenVerify);
+
+    const url = "https://channels.weixin.qq.com/platform/post/create";
+
+    // Before video upload: NO false-positive CAPTCHA, video input detected, phase=idle
+    const preUploadState = inspectPlatformPageState("channels", document, url);
+    expect(preUploadState.hasCaptcha).toBe(false);
+    expect(preUploadState.needsLogin).toBe(false);
+    expect(preUploadState.hasVideoInput).toBe(true);
+    expect(preUploadState.uploadPhase).toBe("idle");
+
+    // Mount loaded cover preview cards (simulating upload completion) -> probe reports ready with hasCaptcha=false
+    const coverWrap = document.createElement("div");
+    coverWrap.className = "cover-preview-wrap";
+    coverWrap.innerHTML = `
+      <div class="vertical-cover-wrap"><div class="vertical-img-wrap"><img class="vertical-img-size" src="https://finder.video.qq.com/frame.jpg" /><div class="edit-btn">编辑</div></div></div>
+      <div class="horizon-cover-wrap"><div class="horizon-img-wrap"><img class="horizon-img-size" src="https://finder.video.qq.com/frame.jpg" /><div class="edit-btn">编辑</div></div></div>
+    `;
+    live.sr.querySelector(".channels-app")!.prepend(coverWrap);
+
+    const readyState = inspectPlatformPageState("channels", document, url);
+    expect(readyState.hasCaptcha).toBe(false);
+    expect(readyState.uploadPhase).toBe("ready");
+    expect(readyState.videoReady).toBe(true);
+    expect(readyState.coverReady).toBe(true);
+  });
+  it("re-uploads the 3:4 个人主页卡片 when the 4:3 share-card save overwrites it with the landscape image", async () => {
+    const live = mountChannels2026WujieDom(document, { coverPreviewReady: true, popInnerCropOnShareCard: false });
+    // Simulate WeChat syncing the share-card material onto the vertical card the first time
+    let overwrites = 0;
+    live.sr.querySelector<HTMLButtonElement>(".outer-cover-confirm")!.addEventListener("click", () => {
+      if (live.state.activeCoverSlot === "horizon" && overwrites === 0) {
+        overwrites++;
+        live.state.verticalCoverFile = live.state.horizonCoverFile;
+        live.sr
+          .querySelector<HTMLImageElement>(".vertical-img-size")!
+          .setAttribute("src", `https://finder.video.qq.com/synced-${live.state.horizonCoverFile}`);
+      }
+    });
+
+    const baseWork = createTestWork();
+    const report = await channelsAdapter.fill({
+      work: createTestWork({
+        common: { ...baseWork.common, location: "", scheduledAt: null },
+        platforms: {
+          ...baseWork.platforms,
+          channels: { ...baseWork.platforms.channels, location: undefined, extLink: undefined },
+        },
+      }),
+      options: createFullFillOptions({
+        fillSchedule: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillExtra: false,
+      }),
+      portraitCoverAsset: createDummyImageAsset("wx-3x4.png"),
+      fourByThreeCoverAsset: createDummyImageAsset("wx-4x3.jpg"),
+      doc: document,
+    });
+
+    const coverStep = report.steps.find((s) => s.step === "cover");
+    expect(overwrites).toBe(1);
+    expect(live.state.verticalCoverFile).toBe("wx-3x4.png");
+    expect(live.state.horizonCoverFile).toBe("wx-4x3.jpg");
+    expect(coverStep?.status).toBe("success");
+    expect(coverStep?.message).toContain("已自动重传");
     expect(live.state.publishClicks).toBe(0);
   });
 });

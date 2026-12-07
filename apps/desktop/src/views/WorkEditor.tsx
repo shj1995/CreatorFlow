@@ -13,6 +13,8 @@ import {
   Sparkles,
   Globe,
   RefreshCw,
+  Rocket,
+  ArrowRightLeft,
 } from 'lucide-react';
 import {
   CoverOrientation,
@@ -41,6 +43,8 @@ interface WorkEditorProps {
   initialPlatform?: PlatformId;
   onBack: () => void;
   onOpenWork: (work: Work) => void;
+  onEnqueuePublish?: (work: Work) => void;
+  onTransferAccount?: (work: Work) => void;
 }
 
 export function WorkEditor({
@@ -48,6 +52,8 @@ export function WorkEditor({
   initialPlatform = 'bilibili',
   onBack,
   onOpenWork,
+  onEnqueuePublish,
+  onTransferAccount,
 }: WorkEditorProps) {
   const {
     templates,
@@ -378,6 +384,30 @@ export function WorkEditor({
                 </div>
               )}
             </div>
+          )}
+
+          {onEnqueuePublish && (
+            <button
+              type="button"
+              onClick={() => onEnqueuePublish(draft)}
+              className="cf-btn-secondary py-1.5 text-[12px] border-accent/40 text-accent hover:bg-accent-soft/70"
+              title="将当前作品加入多平台自动发布队列"
+            >
+              <Rocket className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">加入队列</span>
+            </button>
+          )}
+
+          {onTransferAccount && (
+            <button
+              type="button"
+              onClick={() => onTransferAccount(draft)}
+              className="cf-btn-secondary py-1.5 text-[12px]"
+              title="转换该作品所属账号（或复制到其他账号）"
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">转换账号</span>
+            </button>
           )}
 
           {draft.common.video.localPath?.trim() && (

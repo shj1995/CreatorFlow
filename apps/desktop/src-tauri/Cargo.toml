@@ -1,6 +1,6 @@
 [package]
 name = "creatorflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "CreatorFlow (创流) — Local desktop studio & HTTP/WS API server for multi-platform Chinese video creators"
 authors = ["CreatorFlow Team"]
 edition = "2021"
@@ -44,6 +44,10 @@ tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# Native file / folder pickers on Windows (macOS uses osascript)
+rfd = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"

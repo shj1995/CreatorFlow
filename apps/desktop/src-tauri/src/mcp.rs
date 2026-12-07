@@ -337,7 +337,7 @@ pub fn validate_work_for_platform(work: &Work, platform: PlatformId) -> Validati
             short_title_min: None,
             short_title_max: None,
             description_max: 500,
-            max_tags: 5,
+            max_tags: 4,
             tag_max_len: 20,
             max_chapters: None,
             supports_chapters: false,
@@ -1005,11 +1005,15 @@ async fn handle_tools_call(
         "extract_cover_frame" => exec_extract_cover_frame(state, &args).await,
         "validate_work" => exec_validate_work(state, &args).await,
         "update_publish_status" => exec_update_publish_status(state, &args).await,
-        "list_templates" => exec_list_templates(state).await,
+        "list_templates" => exec_list_templates(state, &args).await,
         "create_template" => exec_create_template(state, args).await,
         "apply_template_to_work" => exec_apply_template_to_work(state, &args).await,
         "delete_template" => exec_delete_template(state, &args).await,
         "list_fill_logs" => exec_list_fill_logs(state, &args).await,
+        "list_accounts" => exec_list_accounts(state).await,
+        "create_account" => exec_create_account(state, args).await,
+        "list_publish_jobs" => exec_list_publish_jobs(state, &args).await,
+        "enqueue_publish_jobs" => exec_enqueue_publish_jobs(state, args).await,
         "get_settings" => exec_get_settings(state).await,
         "update_settings" => exec_update_settings(state, args).await,
         "get_media_stats" => exec_get_media_stats(state).await,
@@ -1046,6 +1050,10 @@ async fn exec_get_health(state: &AppState) -> AppResult<Value> {
 }
 
 async fn exec_list_works(state: &AppState, args: &Value) -> AppResult<Value> {
+    let account_id = args
+        .get("accountId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let q = args.get("q").and_then(|v| v.as_str()).map(|s| s.to_string());
     let status = args
         .get("status")
@@ -1065,9 +1073,11 @@ async fn exec_list_works(state: &AppState, args: &Value) -> AppResult<Value> {
         .map(|n| n as usize);
 
     let db = state.db.clone();
-    let res = tokio::task::spawn_blocking(move || db.list_works(q, status, platform, limit, offset))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let res = tokio::task::spawn_blocking(move || {
+        db.list_works_scoped(account_id, q, status, platform, limit, offset)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
     Ok(json!(res))
 }
 
@@ -1358,12 +1368,78 @@ async fn exec_update_publish_status(state: &AppState, args: &Value) -> AppResult
     Ok(json!(work))
 }
 
-async fn exec_list_templates(state: &AppState) -> AppResult<Value> {
+async fn exec_list_templates(state: &AppState, args: &Value) -> AppResult<Value> {
+    let account_id = args
+        .get("accountId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let db = state.db.clone();
-    let items = tokio::task::spawn_blocking(move || db.list_templates())
+    let items = tokio::task::spawn_blocking(move || db.list_templates_scoped(account_id))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
     Ok(json!({ "items": items, "total": items.len() }))
+}
+
+async fn exec_list_accounts(state: &AppState) -> AppResult<Value> {
+    let db = state.db.clone();
+    let items = tokio::task::spawn_blocking(move || db.list_accounts())
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let sessions = state.list_extension_sessions();
+    Ok(json!({ "items": items, "sessions": sessions }))
+}
+
+async fn exec_create_account(state: &AppState, args: Value) -> AppResult<Value> {
+    let req: crate::models::CreateAccountRequest = serde_json::from_value(args)
+        .map_err(|e| AppError::BadRequest(format!("Invalid create_account arguments: {e}")))?;
+    let db = state.db.clone();
+    let acc = tokio::task::spawn_blocking(move || db.create_account(req))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.broadcast("account.created", json!({ "account": acc }));
+    Ok(json!(acc))
+}
+
+async fn exec_list_publish_jobs(state: &AppState, args: &Value) -> AppResult<Value> {
+    let account_id = args
+        .get("accountId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let work_id = args
+        .get("workId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let status = args
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let db = state.db.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        db.list_publish_jobs(account_id, work_id, status, limit)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(json!({ "items": items, "total": items.len() }))
+}
+
+async fn exec_enqueue_publish_jobs(state: &AppState, args: Value) -> AppResult<Value> {
+    let req: crate::models::EnqueuePublishJobsRequest = serde_json::from_value(args)
+        .map_err(|e| AppError::BadRequest(format!("Invalid enqueue_publish_jobs arguments: {e}")))?;
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.enqueue_publish_jobs(req))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    for job in &res.jobs {
+        state.broadcast("job.created", json!({ "job": job }));
+    }
+    if !res.jobs.is_empty() {
+        state.scheduler_notify.notify_one();
+    }
+    Ok(json!(res))
 }
 
 async fn exec_create_template(state: &AppState, args: Value) -> AppResult<Value> {
@@ -1667,7 +1743,7 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i32, String, Option<Valu
          2. **抖音 (`douyin`)**：标题 ≤ 30 字（写入 `platforms.douyin.titleOverride`），简介 ≤ 1000 字，精准标签 ≤ 5 个，支持原生章节（`enableChapters: true`）。\n\
          3. **小红书 (`xiaohongshu`)**：短标题严格 ≤ 20 字（写入 `platforms.xiaohongshu.titleOverride`），正文 ≤ 1000 字，标签 ≤ 10 个，**支持原生视频章节（`enableChapters: true`）**，推荐 3:4 竖版封面。\n\
          4. **微信视频号 (`channels`)**：短标题必须 **6-16 字**（写入 `platforms.channels.shortTitleOverride`），正文 ≤ 1000 字，标签 ≤ 10 个，原创时设置 `originalCategory`（如 `科技数码`、`知识`），支持 3:4 + 16:9 双封面。\n\
-         5. **快手 (`kuaishou`)**：无独立标题栏，简介必填且 ≤ 500 字，标签 ≤ 5 个，设置二级分类 `category`，支持原生视频章节（`enableChapters: true`，最多 10 个章节、单条 ≤ 12 字、相邻间隔 > 5 秒）。\n\
+         5. **快手 (`kuaishou`)**：无独立标题栏，简介必填且 ≤ 500 字，标签 ≤ 4 个，设置二级分类 `category`，支持原生视频章节（`enableChapters: true`，最多 10 个章节、单条 ≤ 12 字、相邻间隔 > 5 秒）。\n\
          6. **通用章节 (`common.chapters`)**：按 `MM:SS` 严格递增，首章从 `00:00` 开始，覆盖核心看点。\n\n\
          ### 推荐工具调用流程：\n\
          1. 若提供了本地视频路径，先调用 `probe_video` 读取时长与分辨率，再调用 `extract_cover_frame` 分别截取 `landscape` (16:9) 与 `portrait` (3:4) 封面。\n\
@@ -1820,7 +1896,7 @@ pub fn mcp_tools_catalog() -> Value {
                     },
                     "platforms": {
                         "type": "object",
-                        "description": "Per-platform overrides for bilibili, douyin, xiaohongshu (supports enableChapters), channels, kuaishou"
+                        "description": "Per-platform overrides for bilibili (noWatermark defaults to false), douyin, xiaohongshu (supports enableChapters), channels, kuaishou (max 4 tags)"
                     },
                     "notes": { "type": "string" }
                 }
@@ -2041,6 +2117,107 @@ pub fn mcp_tools_catalog() -> Value {
                     "path": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "list_accounts",
+            "description": "List all isolated CreatorFlow multi-account workspaces and currently connected Chrome extension sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "create_account",
+            "description": "Create a new isolated multi-account workspace backed by its own dedicated Chrome Profile.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "color": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "chromeProfileMode": { "type": "string", "enum": ["isolated_dir", "chrome_profile"] },
+                    "chromeUserDataDir": { "type": "string" },
+                    "chromeProfileDirectory": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "list_publish_jobs",
+            "description": "List multi-platform auto-publish queue jobs filtered by accountId, workId, or status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "accountId": { "type": "string" },
+                    "workId": { "type": "string" },
+                    "status": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }
+            }
+        },
+        {
+            "name": "enqueue_publish_jobs",
+            "description": "Enqueue works into the per-account publish queue. Defaults to dispatchMode='concurrent' (different platforms of the same account run in parallel while same account+platform serializes); pass dispatchMode='staggered' (or legacy staggerSeconds > 0) for serial staggered execution. Review mode is default, or opt-in auto_publish.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["workIds"],
+                "properties": {
+                    "accountId": { "type": "string" },
+                    "workIds": { "type": "array", "items": { "type": "string" } },
+                    "platforms": { "type": "array", "items": { "type": "string", "enum": ["bilibili", "douyin", "xiaohongshu", "channels", "kuaishou"] } },
+                    "mode": { "type": "string", "enum": ["review", "auto_publish"] },
+                    "dispatchMode": { "type": "string", "enum": ["concurrent", "staggered"], "description": "Default 'concurrent' runs different platforms of the same account concurrently; 'staggered' serializes all platforms per account with staggerSeconds delay." },
+                    "staggerSeconds": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Used when dispatchMode is 'staggered' (clamped 5..3600, default 30). Passing > 0 without dispatchMode infers 'staggered' for backwards compatibility." }
+                }
+            }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{WorkCommon, WorkPlatforms, WorkPublishStates, WorkStatus, DEFAULT_ACCOUNT_ID};
+
+    #[test]
+    fn test_kuaishou_validation_enforces_max_4_tags() {
+        let mut work = Work {
+            id: "w-ks-tags".to_string(),
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
+            external_id: None,
+            status: WorkStatus::Ready,
+            common: WorkCommon {
+                title: "测试作品".to_string(),
+                short_title: "测试短标题".to_string(),
+                description: "快手简介正文内容".to_string(),
+                tags: vec![
+                    "高中地理".to_string(),
+                    "必修一".to_string(),
+                    "大气的组成和垂直分层".to_string(),
+                    "地理知识讲解".to_string(),
+                ],
+                ..Default::default()
+            },
+            platforms: WorkPlatforms::default(),
+            publish_states: WorkPublishStates::default(),
+            notes: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let four_res = validate_work_for_platform(&work, PlatformId::Kuaishou);
+        assert!(
+            !four_res.warnings.iter().any(|w| w.code == "TAGS_OVER_LIMIT"),
+            "4 tags should be within Kuaishou limit"
+        );
+
+        work.common.tags.push("人教版".to_string());
+        let five_res = validate_work_for_platform(&work, PlatformId::Kuaishou);
+        let over = five_res
+            .warnings
+            .iter()
+            .find(|w| w.code == "TAGS_OVER_LIMIT")
+            .expect("5 tags should trigger TAGS_OVER_LIMIT warning for Kuaishou");
+        assert!(over.message.contains("最多支持 4 个标签"));
+    }
 }

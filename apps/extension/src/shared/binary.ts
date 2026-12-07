@@ -3,17 +3,13 @@
  * between MV3 Background Service Worker and Content Scripts without stack overflow.
  */
 
-const CHUNK_SIZE = 0x8000; // 32 KiB per chunk
+const CHUNK_SIZE = 0x4000; // 16 KiB per chunk (fast & stack-safe for 100MB+ videos)
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chunks: string[] = [];
   for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
     const slice = bytes.subarray(i, i + CHUNK_SIZE);
-    let binary = "";
-    for (let j = 0; j < slice.length; j++) {
-      binary += String.fromCharCode(slice[j]);
-    }
-    chunks.push(binary);
+    chunks.push(String.fromCharCode.apply(null, slice as unknown as number[]));
   }
   return btoa(chunks.join(""));
 }

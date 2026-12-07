@@ -37,6 +37,7 @@ import {
   fillSmallVideoUpload,
   findControl,
   getRootDocument,
+  probeImageOrientation,
   resolveFieldSelectors,
   RICH_EDITOR_SELECTOR,
   TEXT_INPUT_SELECTOR,
@@ -237,6 +238,42 @@ async function uploadLiveChannelsCoverCard(
     return { ok: false, changed: false, reason: `点击${opts.label}后未弹出编辑封面弹窗` };
   }
 
+  // The edit-cover dialog is shared by both cards and its title says which card it edits.
+  // If the cross-card "直接编辑" popover opened the OTHER card's editor, cancel and open ours
+  // directly — otherwise the 4:3 image overwrites the 3:4 个人主页卡片 (or vice versa).
+  const dialogEditsOtherCard = (wrp: HTMLElement): boolean => {
+    const title = normalizeText(
+      wrp.querySelector<HTMLElement>(".weui-desktop-dialog__title")?.textContent,
+    );
+    if (!title) return false;
+    return opts.wrapSelector.includes("vertical")
+      ? /分享/.test(title) && !/个人主页/.test(title)
+      : /个人主页/.test(title) && !/分享/.test(title);
+  };
+  if (dialogEditsOtherCard(dlgWrp)) {
+    const cancelBtn =
+      Array.from(dlgWrp.querySelectorAll<HTMLButtonElement>(".weui-desktop-dialog__ft button")).find(
+        (b) => normalizeText(b.textContent) === "取消",
+      ) ?? dlgWrp.querySelector<HTMLElement>(".weui-desktop-dialog__close-btn");
+    cancelBtn?.click();
+    const cancelDeadline = Date.now() + (fast ? 100 : 2000);
+    while (Date.now() < cancelDeadline && isDialogWrpVisible(dlgWrp)) {
+      await sleep(fast ? 15 : 80);
+    }
+    clickTarget.click();
+    dlgWrp = null;
+    const reopenDeadline = Date.now() + (fast ? 100 : 2000);
+    while (Date.now() < reopenDeadline) {
+      await sleep(fast ? 15 : 80);
+      dlgWrp = findVisibleEditCoverDialogWrp(root);
+      if (dlgWrp) break;
+    }
+    if (!dlgWrp || dialogEditsOtherCard(dlgWrp)) {
+      dlgWrp?.querySelector<HTMLElement>(".weui-desktop-dialog__close-btn")?.click();
+      return { ok: false, changed: false, reason: `${opts.label}的编辑弹窗打开成了另一张卡片，已取消以免覆盖` };
+    }
+  }
+
   const uploaderWrap =
     dlgWrp.querySelector<HTMLElement>(".single-cover-uploader-wrap") ?? dlgWrp;
   const fileInput = uploaderWrap.querySelector<HTMLInputElement>('input[type="file"]');
@@ -330,11 +367,19 @@ async function uploadLiveChannelsCoverCard(
     }
   }
 
-  await sleep(fast ? 15 : 350);
-  const imgAfter =
+  // The card thumbnail updates only after WeChat finishes uploading the cropped image
+  const readImgNow = () =>
     queryDeep<HTMLElement>(opts.wrapSelector, root)
       ?.querySelector<HTMLImageElement>(opts.imgSelector)
       ?.getAttribute("src") ?? "";
+  let imgAfter = readImgNow();
+  const changeDeadline = Date.now() + (fast ? 15 : 4000);
+  while (closed && !(imgAfter && imgAfter !== imgBefore) && Date.now() < changeDeadline) {
+    await sleep(fast ? 10 : 150);
+    imgAfter = readImgNow();
+  }
+  await sleep(fast ? 5 : 200);
+  imgAfter = readImgNow();
   const changed = Boolean(imgAfter && imgAfter !== imgBefore);
 
   return {
@@ -409,17 +454,25 @@ async function fillChannelsLiveDualCover(
 
   const uploaded: string[] = [];
   const failed: string[] = [];
+  const notes: string[] = [];
 
+  const verticalOpts = {
+    wrapSelector: ".vertical-cover-wrap",
+    imgSelector: "img.vertical-img-size, img",
+    label: "个人主页卡片 3:4",
+  };
+  const readVerticalSrc = () =>
+    queryDeep<HTMLElement>(verticalOpts.wrapSelector, root)
+      ?.querySelector<HTMLImageElement>(verticalOpts.imgSelector)
+      ?.getAttribute("src") ?? "";
+
+  let verticalSrcAfterOwnUpload = "";
+  let verticalOk = false;
   if (portraitAsset) {
-    const vRes = await uploadLiveChannelsCoverCard(doc, root, {
-      wrapSelector: ".vertical-cover-wrap",
-      imgSelector: "img.vertical-img-size, img",
-      asset: portraitAsset,
-      label: "个人主页卡片 3:4",
-    });
-    if (vRes.ok) {
-      uploaded.push(`个人主页卡片 3:4（${portraitAsset.fileName}）`);
-    } else {
+    const vRes = await uploadLiveChannelsCoverCard(doc, root, { ...verticalOpts, asset: portraitAsset });
+    verticalOk = vRes.ok;
+    verticalSrcAfterOwnUpload = readVerticalSrc();
+    if (!vRes.ok) {
       failed.push(vRes.reason ?? "个人主页卡片 3:4 上传未生效");
     }
     // Give WeChat Channels ~500ms to finish saving Card 1 & auto-popping "使用此素材作为封面？" on Card 2
@@ -438,6 +491,43 @@ async function fillChannelsLiveDualCover(
     } else {
       failed.push(hRes.reason ?? "分享卡片 4:3 上传未生效");
     }
+  }
+
+  // Verify the 3:4 个人主页卡片 still shows the portrait image: the share-card upload must not have
+  // replaced it, and it must not be a landscape picture (the default 16:9 video frame or the 4:3
+  // cover). Re-upload the vertical card once if either check fails.
+  if (portraitAsset && verticalOk) {
+    const verticalLooksWrong = async (): Promise<boolean> => {
+      const src = readVerticalSrc();
+      if (!src) return false;
+      if (verticalSrcAfterOwnUpload && src !== verticalSrcAfterOwnUpload) return true;
+      return (await probeImageOrientation(src, doc, fast ? 20 : 4000)) === "landscape";
+    };
+    if (await verticalLooksWrong()) {
+      const readHorizonSrc = () =>
+        queryDeep<HTMLElement>(".horizon-cover-wrap", root)
+          ?.querySelector<HTMLImageElement>("img.horizon-img-size, img")
+          ?.getAttribute("src") ?? "";
+      const horizonBeforeRetry = readHorizonSrc();
+      await sleep(fast ? 20 : 500);
+      const retry = await uploadLiveChannelsCoverCard(doc, root, { ...verticalOpts, asset: portraitAsset });
+      verticalSrcAfterOwnUpload = readVerticalSrc();
+      const stillWrong =
+        !retry.ok ||
+        (await probeImageOrientation(verticalSrcAfterOwnUpload, doc, fast ? 20 : 4000)) === "landscape";
+      if (stillWrong) {
+        verticalOk = false;
+        failed.push("个人主页卡片 3:4 仍显示横版图片，请手动点「个人主页卡片」重新上传");
+      } else {
+        notes.push("个人主页卡片首次被覆盖/未生效，已自动重传");
+      }
+      if (shareCardAsset && horizonBeforeRetry && readHorizonSrc() !== horizonBeforeRetry) {
+        failed.push("重传个人主页卡片后分享卡片 4:3 也发生了变化，请检查分享卡片");
+      }
+    }
+  }
+  if (portraitAsset && verticalOk) {
+    uploaded.unshift(`个人主页卡片 3:4（${portraitAsset.fileName}）`);
   }
 
   if (uploaded.length === 0) {
@@ -466,7 +556,7 @@ async function fillChannelsLiveDualCover(
     handled: true,
     result: {
       status: "success",
-      message: `已上传视频号双封面：${uploaded.join(" + ")}`,
+      message: `已上传视频号双封面：${uploaded.join(" + ")}${notes.length > 0 ? `（${notes.join("；")}）` : ""}`,
       selectorUsed: ".cover-preview-wrap (.vertical-cover-wrap + .horizon-cover-wrap)",
     },
   };

@@ -20,6 +20,7 @@ import {
   ChevronUp,
   Edit3,
   ExternalLink,
+  FastForward,
   FolderOpen,
   Info,
   Layers,
@@ -27,10 +28,12 @@ import {
   RotateCcw,
   Sparkles,
   Upload,
+  X,
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MAX_INLINE_VIDEO_BYTES } from "../../shared/api-gateway";
 import { sendBackgroundMessage, type ActiveTabInfo } from "../../shared/messages";
+import type { SidePanelPipelineStatus } from "../App";
 import { DiagnosticProbe } from "./DiagnosticProbe";
 import { StepLogPanel } from "./StepLogPanel";
 
@@ -40,6 +43,7 @@ interface WorkFillViewProps {
   fillOptions: FillOptions;
   running: boolean;
   uploadingVideo: boolean;
+  pipelineStatus?: SidePanelPipelineStatus | null;
   steps: FillStepResult[];
   lastReport: FillReport | null;
   lastWarnings: string[];
@@ -50,6 +54,12 @@ interface WorkFillViewProps {
     platform: PlatformId,
   ) => Promise<{ ok: boolean; message: string }>;
   onExecuteFill: (effectiveWork: Work, platform: PlatformId) => Promise<void>;
+  onUploadAndFill: (
+    effectiveWork: Work,
+    platform: PlatformId,
+  ) => Promise<{ ok: boolean; message: string }>;
+  onCancelUploadAndFill: () => Promise<void>;
+  onSkipUploadWait: () => Promise<void>;
   onWorkUpdated: (updated: Work) => void;
 }
 
@@ -80,6 +90,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
   fillOptions,
   running,
   uploadingVideo,
+  pipelineStatus,
   steps,
   lastReport,
   lastWarnings,
@@ -87,6 +98,9 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
   onChangeFillOptions,
   onUploadVideo,
   onExecuteFill,
+  onUploadAndFill,
+  onCancelUploadAndFill,
+  onSkipUploadWait,
   onWorkUpdated,
 }) => {
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId | null>(null);
@@ -103,6 +117,14 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
   const targetPlatform: PlatformId = selectedPlatform ?? activeTab.platform ?? "bilibili";
   const rule = PLATFORM_RULES[targetPlatform];
   const isTabMatched = activeTab.platform === targetPlatform && activeTab.tabId !== null;
+  const isPipelineActive = Boolean(
+    pipelineStatus &&
+      pipelineStatus.stage !== "done" &&
+      pipelineStatus.stage !== "error" &&
+      pipelineStatus.stage !== "cancelled" &&
+      pipelineStatus.stage !== "needs_attention",
+  );
+  const isPipelineBusy = running || isPipelineActive;
 
   const [overrides, setOverrides] = useState<InlineOverrides>({});
   const [editorOpen, setEditorOpen] = useState(false);
@@ -209,10 +231,15 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
       return;
     }
     if (videoTooLarge) {
-      showToast("err", "视频超过 150MB 直传上限，请点下方「Finder 定位视频」手动拖入");
+      showToast("err", "视频超过 512MB 直传上限，请点下方「Finder 定位视频」手动拖入");
       return;
     }
     const res = await onUploadVideo(effectiveWork, targetPlatform);
+    showToast(res.ok ? "ok" : "err", res.message);
+  };
+
+  const handleUploadAndFillClick = async () => {
+    const res = await onUploadAndFill(effectiveWork, targetPlatform);
     showToast(res.ok ? "ok" : "err", res.message);
   };
 
@@ -719,62 +746,86 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
 
         {videoTooLarge && (
           <div className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-[10px] text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
-            ⚠️ 当前视频体积（{videoSizeLabel}）超过 150MB 直传上限，请点下方「Finder 定位视频」手动拖入上传。
+            ⚠️ 当前视频体积（{videoSizeLabel}）超过 512MB 直传上限，请先点下方「Finder 定位视频」手动拖入上传；拖入后可直接点一键上传并智能填充，插件会自动等待传完再填表。
           </div>
         )}
       </section>
 
-      {/* Primary Two-Step CTAs: ① Upload Video -> ② Smart Fill Metadata */}
+      {/* Primary Upload-First-Then-Fill CTA + Secondary Manual Controls */}
       <div className="space-y-2">
         {isTabMatched ? (
           <div className="space-y-1.5">
             <button
               type="button"
-              disabled={uploadingVideo || running || !hasVideoPath || videoTooLarge}
-              onClick={handleUploadVideoClick}
-              title={
-                !hasVideoPath
-                  ? "该作品未绑定本地视频路径"
-                  : videoTooLarge
-                    ? "超过 150MB 请点下方 Finder 定位视频拖入"
-                    : "先注入上传视频，待平台解析完成后再点下方一键智能填充"
-              }
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-300 bg-sky-50 px-4 py-2 text-xs font-semibold text-sky-800 shadow-sm transition hover:bg-sky-100 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55 dark:border-sky-500/40 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
-            >
-              {uploadingVideo ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>正在注入视频文件...</span>
-                </>
-              ) : (
-                <>
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>
-                    ① 上传视频 · {rule.shortName}
-                    {videoSizeLabel ? ` (${videoSizeLabel})` : ""}
-                  </span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={running || uploadingVideo}
-              onClick={() => onExecuteFill(effectiveWork, targetPlatform)}
+              disabled={isPipelineBusy || uploadingVideo}
+              onClick={handleUploadAndFillClick}
+              title="自动检测页面状态：未上传则先传视频并等待传完，已传完则直接智能填充资料"
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-indigo-500/20 transition hover:brightness-110 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {running ? (
+              {isPipelineBusy ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>智能填充中 ({steps.length})...</span>
+                  <span className="truncate">
+                    {pipelineStatus?.stage === "uploading"
+                      ? "正在上传视频…"
+                      : pipelineStatus?.stage === "waiting_upload"
+                        ? typeof pipelineStatus.uploadProgress === "number"
+                          ? `等待上传完成 (${Math.round(pipelineStatus.uploadProgress)}%)…`
+                          : "等待视频上传完成…"
+                        : pipelineStatus?.stage === "waiting_chapters"
+                          ? "等待章节入口解锁…"
+                          : `智能填充中 (${steps.length})…`}
+                  </span>
                 </>
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  <span>② 一键智能填充 · {rule.shortName}</span>
+                  <span>一键上传并智能填充 · {rule.shortName}</span>
                 </>
               )}
             </button>
+
+            {/* Secondary manual granular buttons */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={uploadingVideo || isPipelineBusy || !hasVideoPath || videoTooLarge}
+                onClick={handleUploadVideoClick}
+                title={
+                  !hasVideoPath
+                    ? "该作品未绑定本地视频路径"
+                    : videoTooLarge
+                      ? "超过 512MB 请点下方 Finder 定位视频拖入"
+                      : "仅注入上传视频文件，不自动等待或填充"
+                }
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] font-medium text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-55 dark:border-sky-500/35 dark:bg-sky-500/10 dark:text-sky-200 dark:hover:bg-sky-500/20"
+              >
+                {uploadingVideo ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>注入视频中…</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-3 w-3" />
+                    <span className="truncate">
+                      仅上传视频{videoSizeLabel ? ` (${videoSizeLabel})` : ""}
+                    </span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={isPipelineBusy || uploadingVideo}
+                onClick={() => void onExecuteFill(effectiveWork, targetPlatform)}
+                title="跳过视频上传检测，直接立即填充当前页面表单资料"
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 transition hover:border-indigo-300 hover:text-indigo-600 disabled:cursor-not-allowed disabled:opacity-55 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500/40 dark:hover:text-indigo-300"
+              >
+                <Sparkles className="h-3 w-3 text-indigo-500" />
+                <span>仅填充资料</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-2.5 dark:border-indigo-500/30 dark:bg-indigo-500/10">
@@ -792,8 +843,61 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
           </div>
         )}
 
+        {/* Live Upload / Wait Progress Banner with Skip-Wait & Cancel Controls (visible even after tab switch or panel reopen) */}
+        {isPipelineActive && pipelineStatus && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 p-2.5 text-xs dark:border-indigo-500/30 dark:bg-indigo-950/50">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 font-medium text-indigo-800 dark:text-indigo-200">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-500" />
+                <span className="break-words text-[11px]">
+                  {pipelineStatus.tabId !== activeTab.tabId
+                    ? `[${PLATFORM_RULES[pipelineStatus.platform].shortName}] ${pipelineStatus.message}`
+                    : pipelineStatus.message}
+                </span>
+              </div>
+              {typeof pipelineStatus.uploadProgress === "number" && (
+                <span className="shrink-0 font-mono text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+                  {Math.round(pipelineStatus.uploadProgress)}%
+                </span>
+              )}
+            </div>
+
+            {typeof pipelineStatus.uploadProgress === "number" && (
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-indigo-200/70 dark:bg-indigo-900/80">
+                <div
+                  className="h-full rounded-full bg-indigo-600 transition-all duration-300 dark:bg-indigo-400"
+                  style={{
+                    width: `${Math.max(2, Math.min(100, pipelineStatus.uploadProgress))}%`,
+                  }}
+                />
+              </div>
+            )}
+
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              {pipelineStatus.canSkipWait && (
+                <button
+                  type="button"
+                  onClick={() => void onSkipUploadWait()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-white px-2 py-1 text-[10.5px] font-medium text-indigo-700 transition hover:bg-indigo-50 dark:border-indigo-500/40 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-indigo-500/15"
+                >
+                  <FastForward className="h-3 w-3" />
+                  <span>跳过等待立即填充</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void onCancelUploadAndFill()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-medium text-slate-600 transition hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:text-rose-400"
+              >
+                <X className="h-3 w-3" />
+                <span>取消</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         <p className="text-center text-[10px] text-slate-400">
-          推荐先点「① 上传视频」待平台解析完成，再点「② 一键智能填充」 · 绝不自动点击发布
+          自动先上传视频，待上传完成再填写封面/标题/标签/章节 · 绝不自动点击发布
         </p>
 
         {/* Secondary CTAs */}
@@ -834,8 +938,13 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
 
       {/* Live Step-by-Step Execution Log */}
       <StepLogPanel
-        running={running || uploadingVideo}
-        runningLabel={uploadingVideo ? "正在上传视频文件..." : "正在执行智能填充..."}
+        running={isPipelineBusy || uploadingVideo}
+        runningLabel={
+          uploadingVideo
+            ? "正在上传视频文件..."
+            : (pipelineStatus?.message ?? "正在执行智能填充...")
+        }
+        uploadProgress={pipelineStatus?.uploadProgress ?? null}
         steps={steps}
         report={lastReport}
         warnings={lastWarnings}

@@ -431,6 +431,45 @@ describe("dom-engine core primitives", () => {
     const r3 = window.getSelection()!.getRangeAt(0);
     expect(r3.startContainer).toBe(editor.children[0]);
     expect(r3.startOffset).toBe(2);
+
+    // ByteDance editor-kit / Douyin `.ace-line` with trailing `span[data-enter="true"]` (\u200B)
+    // and `[data-mention="#"]` pills: NEVER anchor after `\u200B` (offset 1) or inside `[data-mention]`!
+    const dyEditor = document.createElement("div");
+    dyEditor.setAttribute("contenteditable", "true");
+    dyEditor.setAttribute("data-slate-editor", "true");
+    dyEditor.className = "zone-container editor-kit-container";
+    dyEditor.innerHTML =
+      `<div class="ace-line"><div><span data-string="true">第一段</span><span data-string="true" data-enter="true">\u200B</span></div></div>` +
+      `<div class="ace-line"><div><span data-string="true">结尾两张表做小结。</span><span data-string="true" data-enter="true">\u200B</span></div></div>`;
+    document.body.appendChild(dyEditor);
+
+    moveCaretToEnd(dyEditor);
+    const r4 = window.getSelection()!.getRangeAt(0);
+    expect(r4.collapsed).toBe(true);
+    expect(r4.startContainer.nodeType).toBe(Node.TEXT_NODE);
+    expect(r4.startContainer.textContent).toBe("结尾两张表做小结。");
+    expect(r4.startOffset).toBe("结尾两张表做小结。".length);
+
+    // Empty `.ace-line` containing only `<span data-enter="true">\u200B</span>`: offset MUST be 0 (not 1)
+    dyEditor.innerHTML = `<div class="ace-line"><div><span data-string="true" data-enter="true">\u200B</span></div></div>`;
+    moveCaretToEnd(dyEditor);
+    const r5 = window.getSelection()!.getRangeAt(0);
+    expect(r5.startContainer.nodeType).toBe(Node.TEXT_NODE);
+    expect(r5.startContainer.textContent).toBe("\u200B");
+    expect(r5.startOffset).toBe(0);
+
+    // `.ace-line` ending with `[data-mention="#"]` pill + `<span data-enter="true">\u200B</span>`:
+    // MUST anchor AFTER the pill (on `data-enter` offset 0), NEVER inside the mention pill!
+    dyEditor.innerHTML = `<div class="ace-line"><div><span data-string="true">正文 </span><div data-mention="#"><span data-string="true">#高中地理</span></div><span data-string="true" data-enter="true">\u200B</span></div></div>`;
+    moveCaretToEnd(dyEditor);
+    const r6 = window.getSelection()!.getRangeAt(0);
+    const r6Parent =
+      r6.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (r6.startContainer as Element)
+        : r6.startContainer.parentElement;
+    expect(r6Parent?.closest("[data-mention]")).toBeNull();
+    expect(r6.startContainer.textContent).toBe("\u200B");
+    expect(r6.startOffset).toBe(0);
   });
 
   it("setRichTextValue & inputSequentialTags ALWAYS append tags strictly at the END of multi-paragraph ProseMirror editors (never index 0)", async () => {

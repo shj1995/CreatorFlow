@@ -556,11 +556,12 @@ export function TemplatesView({ onOpenWork }: TemplatesViewProps) {
                   </div>
                   <div className="grid grid-cols-2 gap-3 pt-1">
                     <Switch
-                      checked={editing.defaultPlatforms.bilibili?.noWatermark ?? true}
+                      checked={editing.defaultPlatforms.bilibili?.noWatermark ?? false}
                       onChange={(v) =>
                         patchDefaultPlatform('bilibili', { noWatermark: v })
                       }
                       label="默认自制无水印"
+                      description="关闭 B站「添加水印」（默认关闭）"
                     />
                     <Switch
                       checked={
