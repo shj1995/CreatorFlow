@@ -221,6 +221,10 @@ pnpm dev:tauri
 - [API 文档](docs/API.md)：本地 REST、WebSocket 和 MCP 接口
 - [更新日志](CHANGELOG.md)
 
+## 社区致谢
+
+感谢 [LINUX DO](https://linux.do/) 对开源社区的支持。
+
 ## 许可证
 
 [MIT](LICENSE)
