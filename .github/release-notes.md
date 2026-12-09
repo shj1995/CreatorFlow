@@ -19,4 +19,4 @@
 - **浏览器插件**：解压 zip → Chrome 打开 `chrome://extensions` → 打开右上角「开发者模式」→「加载已解压的扩展程序」→ 选择解压后的文件夹。
 - **ffmpeg（可选，用于读取视频信息和截取封面）**：Windows 运行 `winget install ffmpeg`，macOS 运行 `brew install ffmpeg`，装好后重启 CreatorFlow。
 
-完整使用说明见仓库 [README](https://github.com/shj1995/CreatorFlow#下载与安装)。
+完整使用说明见仓库 [README](https://github.com/shj1995/CreatorFlow#下载与安装)，各版本的更新内容见 [CHANGELOG](https://github.com/shj1995/CreatorFlow/blob/main/CHANGELOG.md)。

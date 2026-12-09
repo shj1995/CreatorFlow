@@ -1,0 +1,66 @@
+name: 平台改版 / 填充失败
+description: 某个平台的某个字段填不上、填错，或者出现警告
+title: "[平台改版] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！平台改版是最常见的问题，附上「DOM 诊断探针」的输出能大大加快修复。
+        截图和探针输出里如果有账号昵称、作品内容等个人信息，请先打码。
+
+        等待修复期间，可以先用「设置 → 选择器热修复」临时修好，方法见 [使用指南](https://github.com/shj1995/CreatorFlow/blob/main/docs/user-guide.md#平台改版应急热修)。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - 哔哩哔哩
+        - 抖音
+        - 小红书
+        - 微信视频号
+        - 快手
+    validations:
+      required: true
+  - type: input
+    id: field
+    attributes:
+      label: 出问题的字段
+      description: 例如标题、简介、话题、封面、章节、原创声明、合集、定时发布
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 使用方式
+      options:
+        - 侧边栏一键填充
+        - 发布队列（半自动终审）
+        - 发布队列（全自动点击发布）
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象
+      description: 发生了什么？期望是什么？侧边栏或日志里的报错信息也请贴上。
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: DOM 诊断探针输出
+      description: 在插件侧边栏底部展开「DOM 诊断探针」并扫描，把相关元素的结果截图，或用「复制选择器」复制后贴到这里。
+  - type: input
+    id: version
+    attributes:
+      label: CreatorFlow 版本
+      description: 桌面端版本在「设置 → 关于与诊断」里，插件版本在 chrome://extensions 的 CreatorFlow 卡片上
+      placeholder: 桌面端 0.2.0 / 插件 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: chrome
+    attributes:
+      label: Chrome 版本
+      description: 地址栏打开 chrome://version 可以看到

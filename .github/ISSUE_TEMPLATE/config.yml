@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 使用指南
+    url: https://github.com/shj1995/CreatorFlow/blob/main/docs/user-guide.md
+    about: 多账号、发布队列、媒体库、设置中心等功能的用法
+  - name: 常见问题
+    url: https://github.com/shj1995/CreatorFlow#常见问题
+    about: 插件连不上桌面端、端口被占用、大视频上传等

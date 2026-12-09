@@ -3,8 +3,9 @@ name = "creatorflow"
 version = "0.2.0"
 description = "CreatorFlow (创流) — Local desktop studio & HTTP/WS API server for multi-platform Chinese video creators"
 authors = ["CreatorFlow Team"]
+license = "MIT"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.90"
 
 [lib]
 name = "creatorflow_lib"

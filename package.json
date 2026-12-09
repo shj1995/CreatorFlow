@@ -1,6 +1,7 @@
 {
   "name": "creatorflow-monorepo",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "license": "MIT",
   "private": true,
   "description": "CreatorFlow (创流) — Local-first low-memory desktop & Chrome extension publishing workbench for Chinese video creators",
   "packageManager": "pnpm@10.33.0",

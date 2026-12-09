@@ -1,0 +1,50 @@
+name: 问题反馈
+description: 功能问题、崩溃、安装问题等
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        如果是某个平台的字段填不上或填错，请改用「平台改版 / 填充失败」模板。
+        截图和日志里如果有个人信息，请先打码。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象
+      description: 发生了什么？期望是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 出现……
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 系统
+      options:
+        - Windows 10
+        - Windows 11
+        - macOS（Apple 芯片）
+        - macOS（Intel 芯片）
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CreatorFlow 版本
+      description: 桌面端版本在「设置 → 关于与诊断」里，插件版本在 chrome://extensions 的 CreatorFlow 卡片上
+      placeholder: 桌面端 0.2.0 / 插件 0.2.0
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图
+      description: 「排期与日志」里的相关记录、报错弹窗截图等
