@@ -2,6 +2,7 @@ import {
   createDefaultExternalFieldMapping,
   PLATFORM_IDS,
   PLATFORM_RULES,
+  revealVideoLabel,
   type Account,
   type CustomSelectorsMap,
   type ExternalFieldMapping,
@@ -400,7 +401,7 @@ export const OptionsApp: React.FC = () => {
                   本地 CreatorFlow 桌面端（推荐）
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                  直连本机 Rust/SQLite 服务（默认 127.0.0.1:28650），支持双封面零拷贝中转、Finder 定位视频与发布日志回写。
+                  直连本机 Rust/SQLite 服务（默认 127.0.0.1:28650），支持双封面零拷贝中转、{revealVideoLabel()}与发布日志回写。
                 </p>
               </div>
             </button>

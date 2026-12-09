@@ -40,6 +40,7 @@ import {
   createDefaultMediaLibrarySettings,
   createDefaultPublishStates,
   createDefaultPublishingDefaultsSettings,
+  inFileManager,
   normalizeTags,
 } from '@creatorflow/shared';
 import {
@@ -1141,14 +1142,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       try {
         await client.revealInFinder(path);
-        toast.success('已在 Finder 中定位文件');
+        toast.success(`已${inFileManager()}定位文件`);
       } catch (err) {
         const ok = await revealViaTauri(path);
         if (ok) {
-          toast.success('已在 Finder 中定位文件');
+          toast.success(`已${inFileManager()}定位文件`);
         } else {
           toast.error(
-            '无法在 Finder 中打开文件',
+            `无法${inFileManager()}打开文件`,
             err instanceof Error ? err.message : '请确认文件存在且路径正确',
           );
         }

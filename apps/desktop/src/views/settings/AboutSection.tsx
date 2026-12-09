@@ -16,7 +16,7 @@ import {
   Bot,
   Loader2,
 } from 'lucide-react';
-import { PLATFORM_RULES } from '@creatorflow/shared';
+import { PLATFORM_RULES, inFileManager } from '@creatorflow/shared';
 import { useApp } from '../../context/AppContext';
 import { useToast } from '../../components/ui/Toast';
 import { formatStorageBytes, formatUptime } from '../../lib/format';
@@ -61,7 +61,7 @@ export function AboutSection({ onOpenLogs, onOpenApiDocs }: AboutSectionProps) {
   const handleOpenMediaDir = async () => {
     try {
       const res = await client.openDirectory(effectiveMediaDir);
-      toast.success('已在 Finder 中打开媒体库目录', res.path);
+      toast.success(`已${inFileManager()}打开媒体库目录`, res.path);
     } catch (err) {
       toast.error(
         '无法打开媒体库目录',
@@ -277,7 +277,7 @@ export function AboutSection({ onOpenLogs, onOpenApiDocs }: AboutSectionProps) {
                 className="cf-btn-secondary py-1 px-2.5 text-[12px] shrink-0"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-                在 Finder 中定位
+                {inFileManager()}定位
               </button>
             )}
           </div>
@@ -311,7 +311,7 @@ export function AboutSection({ onOpenLogs, onOpenApiDocs }: AboutSectionProps) {
               className="cf-btn-secondary py-1 px-2.5 text-[12px] shrink-0"
             >
               <FolderOpen className="h-3.5 w-3.5" />
-              在 Finder 中打开
+              {inFileManager()}打开
             </button>
           </div>
         </div>

@@ -25,6 +25,7 @@ import {
   WorkStatus,
   countGraphemes,
   formatChaptersText,
+  inFileManager,
   truncateGraphemes,
 } from '@creatorflow/shared';
 import { useApp } from '../context/AppContext';
@@ -415,10 +416,10 @@ export function WorkEditor({
               type="button"
               onClick={() => revealPath(draft.common.video.localPath)}
               className="cf-btn-secondary py-1.5 text-[12px]"
-              title="在 Finder 中定位视频文件"
+              title={`${inFileManager()}定位视频文件`}
             >
               <FolderOpen className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">在 Finder 中定位</span>
+              <span className="hidden lg:inline">{inFileManager()}定位</span>
             </button>
           )}
 

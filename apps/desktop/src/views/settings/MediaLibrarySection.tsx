@@ -27,6 +27,7 @@ import {
   MediaStorageMode,
   MigrateMediaResponse,
   createDefaultMediaLibrarySettings,
+  inFileManager,
 } from '@creatorflow/shared';
 import { useApp } from '../../context/AppContext';
 import { useToast } from '../../components/ui/Toast';
@@ -199,7 +200,7 @@ export function MediaLibrarySection({
       const res = await client.openDirectory(
         ml.rootDir.trim() || mediaStats?.rootDir || undefined,
       );
-      toast.success('已在 Finder 中打开媒体库目录', res.path);
+      toast.success(`已${inFileManager()}打开媒体库目录`, res.path);
     } catch (err) {
       toast.error(
         '无法打开目录',
@@ -366,7 +367,7 @@ export function MediaLibrarySection({
               ) : (
                 <FolderOpen className="h-3.5 w-3.5" />
               )}
-              在 Finder 中打开
+              {inFileManager()}打开
             </button>
           </div>
         </div>
@@ -463,7 +464,7 @@ export function MediaLibrarySection({
               目录归档结构与实时路径预览
             </h3>
             <p className="text-[12px] text-ink-muted mt-0.5">
-              自定义作品文件在媒体库中的目录组织层次，方便 Finder 直接检索或整包备份
+              自定义作品文件在媒体库中的目录组织层次，方便{inFileManager()}直接检索或整包备份
             </p>
           </div>
         </div>
@@ -665,7 +666,7 @@ export function MediaLibrarySection({
               onClick={() => revealPath(mediaStats.dbPath)}
               className="text-accent hover:underline shrink-0 font-medium"
             >
-              在 Finder 中定位
+              {inFileManager()}定位
             </button>
           </div>
         )}

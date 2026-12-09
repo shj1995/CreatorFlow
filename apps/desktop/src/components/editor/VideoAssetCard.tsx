@@ -18,6 +18,7 @@ import {
   VideoMeta,
   Work,
   formatSecsToTimestamp,
+  inFileManager,
   parseTimestampToSecs,
 } from '@creatorflow/shared';
 import { useApp } from '../../context/AppContext';
@@ -328,7 +329,7 @@ export function VideoAssetCard({
             className="cf-btn-secondary text-[12px] py-1"
           >
             <ExternalLink className="h-3.5 w-3.5" />
-            在 Finder 中显示
+            {inFileManager()}显示
           </button>
 
           {hasVideoPath && !isManaged && (

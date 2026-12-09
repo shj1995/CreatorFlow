@@ -24,6 +24,7 @@ import {
   PlatformId,
   Work,
   WorkStatus,
+  inFileManager,
 } from '@creatorflow/shared';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../components/ui/Toast';
@@ -683,7 +684,7 @@ export function WorksView({
                               revealPath(work.common.video.localPath);
                             }}
                             className="rounded-md p-1 text-ink-muted hover:text-ink hover:bg-subtle transition-colors"
-                            title="在 Finder 中打开视频"
+                            title={`${inFileManager()}打开视频`}
                           >
                             <FolderOpen className="h-3.5 w-3.5" />
                           </button>
@@ -864,7 +865,7 @@ export function WorksView({
                                   revealPath(work.common.video.localPath);
                                 }}
                                 className="rounded-md p-1.5 text-ink-muted hover:text-ink hover:bg-subtle"
-                                title="在 Finder 中打开视频"
+                                title={`${inFileManager()}打开视频`}
                               >
                                 <FolderOpen className="h-3.5 w-3.5" />
                               </button>

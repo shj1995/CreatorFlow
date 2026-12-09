@@ -34,6 +34,10 @@
     "./api-client": {
       "types": "./dist/api-client.d.ts",
       "import": "./dist/api-client.js"
+    },
+    "./file-manager": {
+      "types": "./dist/file-manager.d.ts",
+      "import": "./dist/file-manager.js"
     }
   },
   "files": ["dist"],

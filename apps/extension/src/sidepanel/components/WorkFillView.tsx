@@ -1,8 +1,10 @@
 import {
   countGraphemes,
+  inFileManager,
   PLATFORM_IDS,
   PLATFORM_RULES,
   resolvePlatformPayload,
+  revealVideoLabel,
   validateWorkForPlatform,
   type FillOptions,
   type FillReport,
@@ -32,7 +34,6 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MAX_INLINE_VIDEO_BYTES } from "../../shared/api-gateway";
-import { inFileManager, revealVideoLabel } from "../../shared/platform";
 import { sendBackgroundMessage, type ActiveTabInfo } from "../../shared/messages";
 import type { SidePanelPipelineStatus } from "../App";
 import { DiagnosticProbe } from "./DiagnosticProbe";

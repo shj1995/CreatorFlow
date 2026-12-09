@@ -7,6 +7,7 @@ import {
   mapExternalResponseToWorkInputs,
   PLATFORM_RULES,
   resolvePlatformPayload,
+  revealVideoLabel,
   type Account,
   type AppSettings,
   type AssetKind,
@@ -22,7 +23,6 @@ import {
   type WorksQueryParams,
 } from "@creatorflow/shared";
 import { uint8ArrayToBase64 } from "./binary";
-import { revealVideoLabel } from "./platform";
 import type {
   ContentRequest,
   HealthCheckResult,
