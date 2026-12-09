@@ -22,6 +22,7 @@ import {
   type WorksQueryParams,
 } from "@creatorflow/shared";
 import { uint8ArrayToBase64 } from "./binary";
+import { revealVideoLabel } from "./platform";
 import type {
   ContentRequest,
   HealthCheckResult,
@@ -249,7 +250,7 @@ export async function revealVideoInFinder(
   path: string,
 ): Promise<RevealResponse> {
   if (settings.mode !== "local") {
-    throw new Error("「在 Finder 中定位视频」需要连接本地 CreatorFlow 桌面端");
+    throw new Error(`「${revealVideoLabel()}」需要连接本地 CreatorFlow 桌面端`);
   }
   const client = createLocalClient(settings);
   return client.revealInFinder(path);
@@ -402,7 +403,7 @@ async function fetchWorkAsset(
   if (settings.mode === "local" && hasLocalPath) {
     if (isVideo && work.common.video.sizeBytes && maxBytes && work.common.video.sizeBytes > maxBytes) {
       throw new Error(
-        `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 ${(maxBytes / (1024 * 1024)).toFixed(0)}MB 直传限制，请使用「在 Finder 中定位视频」拖入上传`,
+        `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 ${(maxBytes / (1024 * 1024)).toFixed(0)}MB 直传限制，请使用「${revealVideoLabel()}」拖入上传`,
       );
     }
     const client = createLocalClient(settings);
@@ -580,7 +581,7 @@ export async function streamWorkVideoToTab(
     if (work.common.video.sizeBytes && work.common.video.sizeBytes > MAX_INLINE_VIDEO_BYTES) {
       return {
         ok: false,
-        warning: `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 ${(MAX_INLINE_VIDEO_BYTES / (1024 * 1024)).toFixed(0)}MB 直传上限，请使用「在 Finder 中定位视频」拖入上传`,
+        warning: `视频体积 ${(work.common.video.sizeBytes / (1024 * 1024)).toFixed(1)}MB 超过 ${(MAX_INLINE_VIDEO_BYTES / (1024 * 1024)).toFixed(0)}MB 直传上限，请使用「${revealVideoLabel()}」拖入上传`,
       };
     }
     const client = createLocalClient(settings);

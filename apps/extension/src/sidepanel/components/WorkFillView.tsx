@@ -32,10 +32,14 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MAX_INLINE_VIDEO_BYTES } from "../../shared/api-gateway";
+import { inFileManager, revealVideoLabel } from "../../shared/platform";
 import { sendBackgroundMessage, type ActiveTabInfo } from "../../shared/messages";
 import type { SidePanelPipelineStatus } from "../App";
 import { DiagnosticProbe } from "./DiagnosticProbe";
 import { StepLogPanel } from "./StepLogPanel";
+
+const REVEAL_VIDEO_LABEL = revealVideoLabel();
+const IN_FILE_MANAGER = inFileManager();
 
 interface WorkFillViewProps {
   work: Work;
@@ -231,7 +235,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
       return;
     }
     if (videoTooLarge) {
-      showToast("err", "视频超过 512MB 直传上限，请点下方「Finder 定位视频」手动拖入");
+      showToast("err", `视频超过 512MB 直传上限，请点下方「${REVEAL_VIDEO_LABEL}」手动拖入`);
       return;
     }
     const res = await onUploadVideo(effectiveWork, targetPlatform);
@@ -251,7 +255,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
     }
     const res = await sendBackgroundMessage({ type: "BG_REVEAL_VIDEO", path: videoPath });
     if (res.ok) {
-      showToast("ok", "已在 Finder 中高亮定位视频文件");
+      showToast("ok", `已${IN_FILE_MANAGER}高亮定位视频文件`);
     } else {
       showToast("err", res.error);
     }
@@ -746,7 +750,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
 
         {videoTooLarge && (
           <div className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-[10px] text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
-            ⚠️ 当前视频体积（{videoSizeLabel}）超过 512MB 直传上限，请先点下方「Finder 定位视频」手动拖入上传；拖入后可直接点一键上传并智能填充，插件会自动等待传完再填表。
+            ⚠️ 当前视频体积（{videoSizeLabel}）超过 512MB 直传上限，请先点下方「{REVEAL_VIDEO_LABEL}」手动拖入上传；拖入后可直接点一键上传并智能填充，插件会自动等待传完再填表。
           </div>
         )}
       </section>
@@ -795,7 +799,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
                   !hasVideoPath
                     ? "该作品未绑定本地视频路径"
                     : videoTooLarge
-                      ? "超过 512MB 请点下方 Finder 定位视频拖入"
+                      ? `超过 512MB 请点下方「${REVEAL_VIDEO_LABEL}」拖入`
                       : "仅注入上传视频文件，不自动等待或填充"
                 }
                 className="flex items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] font-medium text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-55 dark:border-sky-500/35 dark:bg-sky-500/10 dark:text-sky-200 dark:hover:bg-sky-500/20"
@@ -908,7 +912,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
             className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             <FolderOpen className="h-3.5 w-3.5 text-amber-500" />
-            <span>Finder 定位视频</span>
+            <span>{REVEAL_VIDEO_LABEL}</span>
           </button>
 
           <button

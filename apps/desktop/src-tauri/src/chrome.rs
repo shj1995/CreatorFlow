@@ -416,7 +416,25 @@ pub fn render_pairing_html(
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "C".to_string()),
     );
-    let dist_str = escape_html(extension_dist_path.unwrap_or("apps/extension/dist"));
+    // Only dev runs (or CREATORFLOW_EXTENSION_DIST) find a real dist dir. Release installs
+    // don't ship one next to the app, so point them at the zip they unzipped instead of a
+    // repo path that doesn't exist on their machine.
+    let extension_step_html = match extension_dist_path.filter(|p| !p.trim().is_empty()) {
+        Some(path) => {
+            let dist_html = escape_html(path);
+            // JSON-encode for the JS string literal so Windows backslashes survive the copy.
+            let dist_js = escape_html(
+                &serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_string()),
+            );
+            format!(
+                r#"点击「加载已解压的扩展程序」，选择目录：<br /><code>{dist_html}</code>
+          <br /><button class="btn" type="button" onclick="navigator.clipboard?.writeText({dist_js}).then(()=>this.textContent='已复制扩展目录路径')">复制扩展目录路径</button>"#
+            )
+        }
+        None => r#"点击「加载已解压的扩展程序」，选择你解压 <code>CreatorFlow-extension-v&lt;版本&gt;.zip</code> 得到的文件夹（里面直接能看到 <code>manifest.json</code> 的那一层）。
+          <br /><span class="section-hint">之前在别的 Chrome 里装过扩展，就选同一个文件夹；还没有的话，先从 CreatorFlow 的 GitHub Releases 下载这个 zip，解压到一个固定位置（之后不要删除或移动）。</span>"#
+            .to_string(),
+    };
 
     let platform_meta: &[(PlatformId, &str, &str, &str, &str)] = &[
         (
@@ -608,8 +626,7 @@ pub fn render_pairing_html(
       <strong>首次启用这个账号的独立 Chrome 窗口？只需 3 步（以后永久记住）：</strong>
       <ol>
         <li>新建标签页打开 <code>chrome://extensions/</code>，打开右上角「开发者模式」。</li>
-        <li>点击「加载已解压的扩展程序」，选择目录：<br /><code>{dist_str}</code>
-          <br /><button class="btn" type="button" onclick="navigator.clipboard?.writeText('{dist_str}').then(()=>this.textContent='已复制扩展目录路径')">复制扩展目录路径</button>
+        <li>{extension_step_html}
         </li>
         <li>加载完成后刷新本页，扩展即自动绑定到 <strong>{acc_name}</strong>，接着点击上方快捷入口登录各平台即可长期保持独立登录态。</li>
       </ol>
@@ -660,9 +677,8 @@ mod tests {
         assert_eq!(parsed[2].user_name.as_deref(), Some("math@example.com"));
     }
 
-    #[test]
-    fn test_render_pairing_html_includes_all_creator_shortcuts() {
-        let acc = Account {
+    fn pairing_test_account() -> Account {
+        Account {
             id: "acc-test".to_string(),
             name: "数学科普号".to_string(),
             color: "#6366F1".to_string(),
@@ -680,7 +696,12 @@ mod tests {
             ],
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
-        };
+        }
+    }
+
+    #[test]
+    fn test_render_pairing_html_includes_all_creator_shortcuts() {
+        let acc = pairing_test_account();
         let html = render_pairing_html(&acc, 28650, Some("/tmp/dist"));
         assert!(html.contains("https://member.bilibili.com/platform/upload/video/frame"));
         assert!(html.contains("https://creator.douyin.com/creator-micro/content/upload"));
@@ -689,5 +710,29 @@ mod tests {
         assert!(html.contains("https://cp.kuaishou.com/article/publish/video"));
         assert!(html.contains("cf-open-all-btn"));
         assert!(html.contains(">数<"));
+    }
+
+    #[test]
+    fn test_render_pairing_html_shows_found_extension_dir_with_copy_button() {
+        let acc = pairing_test_account();
+        let html = render_pairing_html(&acc, 28650, Some(r"C:\Users\me\creatorflow\dist"));
+        assert!(html.contains(r"<code>C:\Users\me\creatorflow\dist</code>"));
+        assert!(html.contains("复制扩展目录路径"));
+        // JSON-escaped inside the JS call so backslashes aren't eaten by the string literal.
+        assert!(html.contains(r"writeText(&quot;C:\\Users\\me\\creatorflow\\dist&quot;)"));
+        assert!(!html.contains("CreatorFlow-extension-v"));
+    }
+
+    #[test]
+    fn test_render_pairing_html_without_extension_dir_points_to_unzipped_folder() {
+        let acc = pairing_test_account();
+        for missing in [None, Some(""), Some("  ")] {
+            let html = render_pairing_html(&acc, 28650, missing);
+            assert!(!html.contains("apps/extension/dist"));
+            assert!(!html.contains("复制扩展目录路径"));
+            assert!(!html.contains("clipboard"));
+            assert!(html.contains("CreatorFlow-extension-v&lt;版本&gt;.zip"));
+            assert!(html.contains("manifest.json"));
+        }
     }
 }
