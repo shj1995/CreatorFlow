@@ -179,6 +179,13 @@ fn default_copyright() -> String {
     "original".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BilibiliCreationStatement {
+    AiGenerated,
+    None,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BilibiliConfig {
@@ -190,6 +197,8 @@ pub struct BilibiliConfig {
     pub tags_override: Option<Vec<String>>,
     #[serde(default = "default_copyright")]
     pub copyright: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creation_statement: Option<BilibiliCreationStatement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reprint_source: Option<String>,
     pub category: Vec<String>,
@@ -218,6 +227,7 @@ impl Default for BilibiliConfig {
             description_override: None,
             tags_override: None,
             copyright: default_copyright(),
+            creation_statement: None,
             reprint_source: None,
             category: vec!["科技".to_string(), "软件应用".to_string()],
             dynamic_text: None,
@@ -571,6 +581,8 @@ pub struct ConnectedExtensionSession {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extension_version: Option<String>,
+    #[serde(default)]
+    pub bilibili_query: bool,
     pub connected_at: String,
     pub last_seen_at: String,
 }
@@ -1565,6 +1577,29 @@ mod tests {
         }
         work.recompute_status();
         assert_eq!(work.status, WorkStatus::Published);
+    }
+
+    #[test]
+    fn test_bilibili_creation_statement_round_trip_and_clear() {
+        let legacy: BilibiliConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.creation_statement, None);
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("creationStatement").is_none());
+
+        for statement in ["ai_generated", "none"] {
+            deep_merge_json(&mut value, json!({ "creationStatement": statement }));
+            let cfg: BilibiliConfig = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(cfg).unwrap()["creationStatement"],
+                statement
+            );
+        }
+
+        deep_merge_json(&mut value, json!({ "creationStatement": null }));
+        let cleared: BilibiliConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(cleared, legacy);
+        let invalid = json!({ "creationStatement": "unknown" });
+        assert!(serde_json::from_value::<BilibiliConfig>(invalid).is_err());
     }
 
     #[test]

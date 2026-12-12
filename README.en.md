@@ -16,14 +16,14 @@ Prepare a video's metadata once on your desktop, then fill in the upload forms o
 
 <p align="center"><img src="docs/images/editor.png" alt="CreatorFlow work editor with live per-platform checks" width="900"></p>
 
-CreatorFlow has two parts: a **desktop app** (Windows / macOS, built with Tauri + Rust) that manages your works, videos and covers, and a **Chrome extension** that reads those works on each platform's upload page and fills in the form. Both run on your own computer; no data goes through any third-party server.
+CreatorFlow has two parts: a **desktop app** (Windows / macOS, built with Tauri + Rust) that manages your works, videos and covers, and a **Chrome extension** that reads those works on each platform's upload page and fills in the form. They exchange work data over a local API on your computer.
 
 > The app's interface is in Chinese, as are the supported platforms. This page is a short overview; the [Chinese README](README.md) has the full guide.
 
 ## Features
 
 - **One set of metadata, five platforms**: title, short title, description, tags, landscape/portrait covers, chapters, collections, originality declaration and scheduled publishing, adapted to and checked against each platform's limits.
-- **One-click fill on the upload page**: the extension's side panel uploads the video, waits for the upload to finish, then fills in everything else.
+- **One-click fill** uploads the video and fills in the submission form. On Bilibili, the side panel and review queue can fill the title, description and tags during upload and check them again afterward.
 - **Multiple accounts**: each account has its own works, templates and logs, and its own Chrome user data directory (or an existing Chrome profile), so logins never mix.
 - **Publish queue**: send one work to several platforms at once, concurrently or staggered.
 - **You click "Publish" by default**: filling stops on the upload page for your review. Only the opt-in "auto publish" queue mode clicks the button, and only when there are zero errors and no captcha or login prompt.
@@ -51,11 +51,11 @@ With the desktop app running:
 claude mcp add --transport http creatorflow http://127.0.0.1:28650/mcp
 ```
 
-A stdio binary, `creatorflow-mcp`, ships with the app and also works when the app is closed; copy its path from Settings → AI / MCP. See [docs/API.md](docs/API.md) for the tool list.
+Copy the path to the bundled `creatorflow-mcp` binary from Settings → AI / MCP. Stdio can manage local works offline. Bilibili topic search and tag suggestions require the local HTTP MCP service and a paired Chrome profile signed in to Bilibili. See [docs/API.md](docs/API.md) for the tool list.
 
 ## Privacy
 
-Your database and media stay on your machine, and the code contains no analytics or telemetry. The local API listens on `127.0.0.1` only. The extension asks for access to all sites because it can pull works from a custom external API of your choice; without that, it only talks to the local desktop app and acts only on the five platforms' creator pages.
+Your database and media stay on your machine, and the code contains no analytics or telemetry. The local API listens on `127.0.0.1` by default. The optional [Bilibili MCP tools](docs/API.md#b-站投稿话题与推荐标签) automatically use the paired Chrome profile while it is connected to the local queue. When a tool is called, Chrome sends the supplied keyword, title, description or subcategory ID to `member.bilibili.com` using the active Bilibili session. The extension returns filtered results to the local service without copying cookies into a file. The extension asks for access to all sites because it can pull works from a custom external API of your choice. Bilibili queries use the existing creator-center host permission.
 
 ## Disclaimer
 

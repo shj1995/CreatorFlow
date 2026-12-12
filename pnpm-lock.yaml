@@ -37,7 +37,7 @@ importers:
         version: 18.3.7(@types/react@18.3.32)
       '@vitejs/plugin-react':
         specifier: ^4.3.4
-        version: 4.7.0(vite@6.4.6(jiti@1.21.7))
+        version: 4.7.0(vite@6.4.6(@types/node@22.20.8)(jiti@1.21.7))
       autoprefixer:
         specifier: ^10.4.20
         version: 10.7.1(postcss@8.5.34)
@@ -52,7 +52,7 @@ importers:
         version: 5.9.3
       vite:
         specifier: ^6.0.6
-        version: 6.4.6(jiti@1.21.7)
+        version: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)
 
   apps/extension:
     dependencies:
@@ -72,6 +72,9 @@ importers:
       '@types/chrome':
         specifier: ^0.0.287
         version: 0.0.287
+      '@types/node':
+        specifier: 22.20.8
+        version: 22.20.8
       '@types/react':
         specifier: ^18.3.12
         version: 18.3.32
@@ -80,7 +83,7 @@ importers:
         version: 18.3.7(@types/react@18.3.32)
       '@vitejs/plugin-react':
         specifier: ^4.3.4
-        version: 4.7.0(vite@6.4.6(jiti@1.21.7))
+        version: 4.7.0(vite@6.4.6(@types/node@22.20.8)(jiti@1.21.7))
       autoprefixer:
         specifier: ^10.4.20
         version: 10.7.1(postcss@8.5.34)
@@ -98,10 +101,10 @@ importers:
         version: 5.9.3
       vite:
         specifier: ^6.0.6
-        version: 6.4.6(jiti@1.21.7)
+        version: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)
       vitest:
         specifier: ^2.1.8
-        version: 2.1.9(jsdom@25.0.1)
+        version: 2.1.9(@types/node@22.20.8)(jsdom@25.0.1)
 
   packages/shared:
     devDependencies:
@@ -110,7 +113,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: ^3.0.7
-        version: 3.2.7(jiti@1.21.7)(jsdom@25.0.1)
+        version: 3.2.7(@types/node@22.20.8)(jiti@1.21.7)(jsdom@25.0.1)
 
 packages:
 
@@ -811,6 +814,9 @@ packages:
 
   '@types/har-format@1.2.16':
     resolution: {integrity: sha512-fluxdy7ryD3MV6h8pTfTYpy/xQzCFC7m89nOH9y94cNqJ1mDIDPut7MnRHI3F6qRmh/cT2fUjG1MLdCNb4hE9A==}
+
+  '@types/node@22.20.8':
+    resolution: {integrity: sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==}
 
   '@types/prop-types@15.7.15':
     resolution: {integrity: sha512-F6bEyamV9jKGAFBEmlQnesRPGOQqS2+Uwi0Em15xenOxHaf2hv6L8YCVn3rPdPJOiJfPiCnLIRyvwVaqMY3MIw==}
@@ -1515,6 +1521,9 @@ packages:
     engines: {node: '>=14.17'}
     hasBin: true
 
+  undici-types@6.21.0:
+    resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
+
   update-browserslist-db@1.4.0:
     resolution: {integrity: sha512-WPJuOnjI9FWDct4fB+ej4Mz8opLaw5CDcZ2t44tFZ0vIQVYWzBhWR3mkixuUj/A7+vY4V9+ApOZ2YYLwdgq46w==}
     hasBin: true
@@ -2200,6 +2209,10 @@ snapshots:
 
   '@types/har-format@1.2.16': {}
 
+  '@types/node@22.20.8':
+    dependencies:
+      undici-types: 6.21.0
+
   '@types/prop-types@15.7.15': {}
 
   '@types/react-dom@18.3.7(@types/react@18.3.32)':
@@ -2211,7 +2224,7 @@ snapshots:
       '@types/prop-types': 15.7.15
       csstype: 3.2.4
 
-  '@vitejs/plugin-react@4.7.0(vite@6.4.6(jiti@1.21.7))':
+  '@vitejs/plugin-react@4.7.0(vite@6.4.6(@types/node@22.20.8)(jiti@1.21.7))':
     dependencies:
       '@babel/core': 7.29.16
       '@babel/plugin-transform-react-jsx-self': 7.29.7(@babel/core@7.29.16)
@@ -2219,7 +2232,7 @@ snapshots:
       '@rolldown/pluginutils': 1.0.0-beta.27
       '@types/babel__core': 7.20.5
       react-refresh: 0.17.0
-      vite: 6.4.6(jiti@1.21.7)
+      vite: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)
     transitivePeerDependencies:
       - supports-color
 
@@ -2238,21 +2251,21 @@ snapshots:
       chai: 5.3.3
       tinyrainbow: 2.0.0
 
-  '@vitest/mocker@2.1.9(vite@5.4.21)':
+  '@vitest/mocker@2.1.9(vite@5.4.21(@types/node@22.20.8))':
     dependencies:
       '@vitest/spy': 2.1.9
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 5.4.21
+      vite: 5.4.21(@types/node@22.20.8)
 
-  '@vitest/mocker@3.2.7(vite@6.4.6(jiti@1.21.7))':
+  '@vitest/mocker@3.2.7(vite@6.4.6(@types/node@22.20.8)(jiti@1.21.7))':
     dependencies:
       '@vitest/spy': 3.2.7
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 6.4.6(jiti@1.21.7)
+      vite: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)
 
   '@vitest/pretty-format@2.1.9':
     dependencies:
@@ -2956,6 +2969,8 @@ snapshots:
 
   typescript@5.9.3: {}
 
+  undici-types@6.21.0: {}
+
   update-browserslist-db@1.4.0(browserslist@4.29.6):
     dependencies:
       browserslist: 4.29.6
@@ -2964,13 +2979,13 @@ snapshots:
 
   util-deprecate@1.0.2: {}
 
-  vite-node@2.1.9:
+  vite-node@2.1.9(@types/node@22.20.8):
     dependencies:
       cac: 6.7.14
       debug: 4.4.3
       es-module-lexer: 1.7.0
       pathe: 1.1.2
-      vite: 5.4.21
+      vite: 5.4.21(@types/node@22.20.8)
     transitivePeerDependencies:
       - '@types/node'
       - less
@@ -2982,13 +2997,13 @@ snapshots:
       - supports-color
       - terser
 
-  vite-node@3.2.4(jiti@1.21.7):
+  vite-node@3.2.4(@types/node@22.20.8)(jiti@1.21.7):
     dependencies:
       cac: 6.7.14
       debug: 4.4.3
       es-module-lexer: 1.7.0
       pathe: 2.0.3
-      vite: 6.4.6(jiti@1.21.7)
+      vite: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)
     transitivePeerDependencies:
       - '@types/node'
       - jiti
@@ -3003,15 +3018,16 @@ snapshots:
       - tsx
       - yaml
 
-  vite@5.4.21:
+  vite@5.4.21(@types/node@22.20.8):
     dependencies:
       esbuild: 0.21.5
       postcss: 8.5.34
       rollup: 4.68.9
     optionalDependencies:
+      '@types/node': 22.20.8
       fsevents: 2.3.3
 
-  vite@6.4.6(jiti@1.21.7):
+  vite@6.4.6(@types/node@22.20.8)(jiti@1.21.7):
     dependencies:
       esbuild: 0.25.12
       fdir: 6.5.0(picomatch@4.0.7)
@@ -3020,13 +3036,14 @@ snapshots:
       rollup: 4.68.9
       tinyglobby: 0.2.17
     optionalDependencies:
+      '@types/node': 22.20.8
       fsevents: 2.3.3
       jiti: 1.21.7
 
-  vitest@2.1.9(jsdom@25.0.1):
+  vitest@2.1.9(@types/node@22.20.8)(jsdom@25.0.1):
     dependencies:
       '@vitest/expect': 2.1.9
-      '@vitest/mocker': 2.1.9(vite@5.4.21)
+      '@vitest/mocker': 2.1.9(vite@5.4.21(@types/node@22.20.8))
       '@vitest/pretty-format': 2.1.9
       '@vitest/runner': 2.1.9
       '@vitest/snapshot': 2.1.9
@@ -3042,10 +3059,11 @@ snapshots:
       tinyexec: 0.3.2
       tinypool: 1.1.1
       tinyrainbow: 1.2.0
-      vite: 5.4.21
-      vite-node: 2.1.9
+      vite: 5.4.21(@types/node@22.20.8)
+      vite-node: 2.1.9(@types/node@22.20.8)
       why-is-node-running: 2.3.0
     optionalDependencies:
+      '@types/node': 22.20.8
       jsdom: 25.0.1
     transitivePeerDependencies:
       - less
@@ -3058,11 +3076,11 @@ snapshots:
       - supports-color
       - terser
 
-  vitest@3.2.7(jiti@1.21.7)(jsdom@25.0.1):
+  vitest@3.2.7(@types/node@22.20.8)(jiti@1.21.7)(jsdom@25.0.1):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/expect': 3.2.7
-      '@vitest/mocker': 3.2.7(vite@6.4.6(jiti@1.21.7))
+      '@vitest/mocker': 3.2.7(vite@6.4.6(@types/node@22.20.8)(jiti@1.21.7))
       '@vitest/pretty-format': 3.2.7
       '@vitest/runner': 3.2.7
       '@vitest/snapshot': 3.2.7
@@ -3080,10 +3098,11 @@ snapshots:
       tinyglobby: 0.2.17
       tinypool: 1.1.1
       tinyrainbow: 2.0.0
-      vite: 6.4.6(jiti@1.21.7)
-      vite-node: 3.2.4(jiti@1.21.7)
+      vite: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)
+      vite-node: 3.2.4(@types/node@22.20.8)(jiti@1.21.7)
       why-is-node-running: 2.3.0
     optionalDependencies:
+      '@types/node': 22.20.8
       jsdom: 25.0.1
     transitivePeerDependencies:
       - jiti

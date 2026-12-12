@@ -71,6 +71,7 @@ type PlatformId = "bilibili" | "douyin" | "xiaohongshu" | "channels" | "kuaishou
       "descriptionOverride": "",
       "tagsOverride": [],
       "copyright": "original",
+      "creationStatement": null,
       "reprintSource": "",
       "category": ["科技", "软件应用"],
       "dynamicText": "新视频上线啦，欢迎三连！",
@@ -262,7 +263,7 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
    - 所有写入操作同步广播 WebSocket 事件（`work.created` / `work.updated` / `work.deleted` / `publish.updated`），打开的桌面端实时刷新。
 2. **原生 Stdio 二进制 (`creatorflow-mcp`)**
    - 严格使用 stdout 传输换行分隔的 JSON-RPC 2.0 报文，日志仅输出至 stderr，绝不污染协议流。
-   - **混合在线优先机制**：优先尝试转发至运行中的本地 HTTP 端点（`CREATORFLOW_API_URL`，默认 `http://127.0.0.1:28650`，短超时探测），以便实时联动桌面 UI；当桌面端未启动时，自动回退在进程内直连本地 SQLite 数据库（`CREATORFLOW_DB_PATH`）完成全部读写操作！
+   - 请求默认优先转发到本机 HTTP MCP 服务（`CREATORFLOW_API_URL`，默认 `http://127.0.0.1:28650`）。服务未运行时，stdio 可直接读写本地 SQLite 作品库。此时没有连接扩展的 WebSocket，B 站查询工具会返回 `browser` 错误。
 
 ### 4.2 支持的 JSON-RPC 方法
 
@@ -273,6 +274,8 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 | 分类 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | **系统与状态** | `get_health` | 获取服务健康状态、版本、`ffmpeg`/`ffprobe` 可用性、作品数与 WS 客户端数 |
+| **B 站创作中心** | `bilibili_search_topics` | 按关键词查询投稿话题和活动信息 |
+| | `bilibili_recommend_tags` | 按标题、简介或两者推荐普通标签，可指定子分区 |
 | **作品 CRUD** | `list_works` | 按关键词 `q`、`status`、`platform`、`limit`、`offset` 搜索筛选作品 |
 | | `get_work` | 按 `id` 获取完整作品详情（可选附带 5 平台合规体检报告） |
 | | `create_work` | 创建多平台作品（含 `common`、`platforms` 含小红书章节开关、`notes` 与自动媒体入库） |
@@ -285,9 +288,47 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 | | `reveal_file_in_finder` | 在 macOS Finder 中定位并高亮本地文件 |
 | **校验与发布** | `validate_work` | 对单平台或全部 5 平台执行合规校验（标题/短标题字数、标签、封面、章节含小红书、原创、定时） |
 | | `update_publish_status` | 更新某平台发布状态（`pending`/`filled`/`published`/`failed`）、`publishedUrl` 与 `lastError` |
+| | `list_accounts`, `enqueue_publish_jobs`, `list_publish_jobs` | 查看绑定账号、将作品加入发布队列、查询任务和填表报告 |
 | **模板与日志** | `list_templates`, `create_template`, `apply_template_to_work`, `delete_template` | 管理预设模板并将模板一键套用到指定作品 |
 | | `list_fill_logs` | 查询 Chrome 扩展自动填充历史报告 |
 | **设置与同步** | `get_settings`, `update_settings`, `get_media_stats`, `sync_external_works` | 读写全局设置、查询媒体库存储统计、触发外部 API 同步 |
+
+#### B 站投稿话题与推荐标签
+
+两个只读工具按需将查询参数发往 `member.bilibili.com`。查询不会写入作品、参加活动或启动上传。
+
+**自动使用已配对的浏览器**
+
+1. 启动本机桌面端或独立服务，保持 HTTP MCP 和扩展的后台队列连接开启。将 Chrome 配置与创流账号配对，确认该账号已启用 B 站。
+2. 在此 Chrome 配置中登录 [B 站创作中心](https://member.bilibili.com/)。配对并连接后即可查询，重启或重连时自动恢复。无需单独启用查询或配置 Cookie 文件。
+3. 正常查询只需要 Chrome 和本机服务运行，侧栏、投稿页均可关闭。实际查询返回登录失效或访问受限时，B 站侧栏提供创作中心链接。请在官网处理后重新发起查询。
+
+配对、启动、心跳和重连不会向 B 站发送测试请求。只有实际调用时，Chrome 才会携带当前网站登录信息向 B 站发起查询。扩展只向本机回传筛选后的结果或错误。可访问本机 MCP 的客户端均可使用此功能，请限制服务访问并配置 API Key。
+
+两个工具都可传 `accountId`（创流账号 ID，可通过 `list_accounts` 获取）。只有一个符合条件的连接时可省略。多个账号同时连接时请明确指定，同一账号只连接一个 Chrome 配置。`GET /api/v1/extensions/sessions` 中的 `bilibiliQuery` 表示扩展支持浏览器查询，实际登录状态以站点响应为准。
+
+**查询与回读**
+
+以下为 `tools/call` 的 `params` 示例，读取 `result.structuredContent`。写入前请替换作品 ID，按实际结果选择话题和标签。
+
+```jsonl
+{"name":"bilibili_search_topics","arguments":{"keyword":"自然观察","pageSize":5}}
+{"name":"bilibili_recommend_tags","arguments":{"title":"怎样用相机记录春天的鸟类","description":"观察公园鸟类的习性和鸣叫。"}}
+{"name":"update_work","arguments":{"id":"<作品 ID>","platforms":{"bilibili":{"activityTag":"<话题完整名称>","tagsOverride":["摄影","鸟类"]}}}}
+{"name":"get_work","arguments":{"id":"<作品 ID>"}}
+```
+
+- `bilibili_search_topics` 要求 `keyword` 为 1–100 个字符。`pageSize` 为 1–50，默认 10。`offset` 是跳过的条目数，默认 0。返回 `topics[]`、`tips` 和 `pageInfo.{offset,hasMore}`。核对活动规则后将 `topics[].name` 写入 `activityTag`。
+- `bilibili_recommend_tags` 至少需要一个非空字段，`title` 最多 80 个字符，`description` 最多 2000 个字符。可传已知的子分区 ID `subtypeId`（正整数）。返回按原顺序去重的 `tags[]`。选了话题时另选至多 9 个普通标签。
+- 这两个工具只对创作中心的 `/x/vupre/web/topic/search` 和 `/x/vupre/web/tag/recommend` 发送 GET 请求，当前接口无需 WBI 签名或 CSRF 参数。接口参考[话题搜索](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L301-L417)和[标签推荐](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L807-L902)。
+- 失败时 `result.isError=true`。`structuredContent.kind` 区分 `invalidArguments`、`browser`（未配对、连接中断或账号冲突等）、`network`、`response` 和 `bilibili`。站点错误保留 `httpStatus`、`code`、过滤后的 `message` 和可用的 `requestId`。扩展请求超时 12 秒，服务端等待上限 16 秒。不重试、不跟随重定向。遇到风控请停止调用，在站内处理。
+
+**预填与人工终审**
+
+- `platforms.bilibili.creationStatement` 可选 `ai_generated`（含 AI 生成内容）或 `none`（内容无需标注）。更新时省略保留原值，传 `null` 清空。声明与转载权限冲突时保留页面设置并提示核对。
+- 扩展已配对、队列已开启且已登录 B 站时，可调用 `enqueue_publish_jobs`，传入 `{"workIds":["<作品 ID>"],"platforms":["bilibili"],"mode":"review"}`。**这会打开新标签页并真实上传视频**。已有上传时请在原页面使用「仅填充资料」。
+- 侧栏一键上传与 `review` 队列会在上传期间尝试预填标题、简介和普通标签，完成后复核。话题仅选唯一同名结果，保留手动选择。封面保存结果不明时请核对页面，避免重复上传。
+- 用 `list_publish_jobs` 按 `workId` 查询并核对任务 ID。`ready_to_publish` 表示等待人工终审，投稿前请检查 `fillReport.steps` 中的警告和错误。B 站自动发布模式遇到标签、话题或版权步骤的警告也会暂停。
 
 ### 4.4 MCP Resources 与 Prompts
 
@@ -327,6 +368,8 @@ curl -s -X POST http://127.0.0.1:28650/mcp \
 ---
 
 ## 5. WebSocket 实时事件协议 (`GET /ws`)
+
+扩展在 `extension.hello` 和 `extension.heartbeat` 中声明 `bilibiliQuery`。服务仅向选定的连接发送 `bilibili.query`，按原连接、账号和请求 ID 接收 `bilibili.result`。查询参数和结果不会广播到其他连接。
 
 服务端向所有已连接客户端（桌面端 UI & Chrome 扩展）实时广播 JSON 事件：
 

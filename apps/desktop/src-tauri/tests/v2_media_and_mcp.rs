@@ -259,9 +259,10 @@ async fn test_managed_media_library_copy_move_reference_structures_and_cleanup()
             .unwrap(),
     );
     assert!(archived_landscape.is_file());
-    assert!(archived_landscape.starts_with(std::fs::canonicalize(&media_root).unwrap()));
-    assert!(archived_landscape.to_string_lossy().contains("/works/"));
-    assert!(archived_landscape.to_string_lossy().ends_with("/cover_landscape.jpg"));
+    let canonical_root = media_root.canonicalize().unwrap();
+    assert!(archived_landscape
+        .canonicalize().unwrap().starts_with(canonical_root.join("works")));
+    assert!(archived_landscape.ends_with("cover_landscape.jpg"));
     assert!(ext_cover_l.is_file(), "Copy mode must preserve original file");
     assert_eq!(
         created["common"]["covers"]["portraitPath"],
@@ -304,7 +305,8 @@ async fn test_managed_media_library_copy_move_reference_structures_and_cleanup()
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(reimported["storedPath"], imported_video["storedPath"]);
+    let reimported_path = PathBuf::from(reimported["storedPath"].as_str().unwrap());
+    assert_eq!(reimported_path.canonicalize().unwrap(), stored_video.canonicalize().unwrap());
 
     // Verify HTTP Range (206 Partial Content) streaming from new structured managed folder
     let range_res = app
@@ -425,7 +427,8 @@ async fn test_managed_media_library_copy_move_reference_structures_and_cleanup()
     assert_eq!(st, StatusCode::CREATED);
     let flat_id = flat_work["id"].as_str().unwrap().to_string();
     let flat_path = PathBuf::from(flat_work["common"]["covers"]["landscapePath"].as_str().unwrap());
-    assert!(flat_path.to_string_lossy().contains("/files/"));
+    assert!(flat_path
+        .canonicalize().unwrap().starts_with(canonical_root.join("files")));
     assert!(flat_path
         .file_name()
         .unwrap()
@@ -608,7 +611,7 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
         .unwrap();
     assert_eq!(notif_res.status(), StatusCode::ACCEPTED);
 
-    // 3. tools/list -> all 22 tools registered
+    // 3. tools/list -> expected tools registered
     let (st, list_tools) = post_json(
         &app,
         "/mcp",
@@ -623,6 +626,8 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     for expected in [
+        "bilibili_search_topics",
+        "bilibili_recommend_tags",
         "get_health",
         "list_works",
         "get_work",
@@ -647,6 +652,19 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
         "reveal_file_in_finder",
     ] {
         assert!(tool_names.contains(&expected), "Missing MCP tool: {expected}");
+    }
+
+    // Invalid Bilibili input must fail locally, even on machines with a configured session.
+    for name in ["bilibili_search_topics", "bilibili_recommend_tags"] {
+        let (st, rpc) = post_json(
+            &app,
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":name,"method":"tools/call","params":{"name":name,"arguments":{}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rpc["result"]["isError"], true);
+        assert_eq!(rpc["result"]["structuredContent"]["kind"], "invalidArguments");
     }
 
     // 4. tools/call -> create_work + verify live WS broadcast

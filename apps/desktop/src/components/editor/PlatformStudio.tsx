@@ -763,12 +763,12 @@ function BilibiliFields({
         </div>
 
         <div>
-          <label className="cf-label">活动标签（可选）</label>
+          <label className="cf-label">投稿话题（可选）</label>
           <input
             type="text"
             value={config.activityTag ?? ''}
             onChange={(e) => onChange({ activityTag: e.target.value })}
-            placeholder="例如：必剪创作激励"
+            placeholder="填写完整话题名"
             className="cf-input"
           />
         </div>
@@ -788,6 +788,24 @@ function BilibiliFields({
           />
         </div>
       )}
+
+      <div>
+        <label htmlFor="bilibili-creation-statement" className="cf-label">
+          创作声明（可选）
+        </label>
+        <select
+          id="bilibili-creation-statement"
+          value={config.creationStatement ?? ''}
+          onChange={(e) => onChange({
+            creationStatement: (e.target.value || null) as BilibiliConfig['creationStatement'],
+          })}
+          className="cf-select w-full"
+        >
+          <option value="">未设置（沿用默认行为）</option>
+          <option value="ai_generated">含AI生成内容</option>
+          <option value="none">内容无需标注</option>
+        </select>
+      </div>
 
       {/* Two-level Category */}
       <div className="grid grid-cols-2 gap-3">

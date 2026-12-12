@@ -710,7 +710,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
                   className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-600 dark:bg-slate-800"
                 />
                 <span className="truncate">
-                  {label}
+                  {targetPlatform === "bilibili" && key === "fillOriginal" ? "创作声明" : label}
                   {hint && <span className="ml-0.5 text-[9px] text-slate-400">{hint}</span>}
                 </span>
               </label>
@@ -764,7 +764,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
               type="button"
               disabled={isPipelineBusy || uploadingVideo}
               onClick={handleUploadAndFillClick}
-              title="自动检测页面状态：未上传则先传视频并等待传完，已传完则直接智能填充资料"
+              title="自动检测页面状态，按需上传视频并填写资料。已传完则直接填充。"
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-indigo-500/20 transition hover:brightness-110 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {isPipelineBusy ? (
@@ -902,7 +902,9 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
         )}
 
         <p className="text-center text-[10px] text-slate-400">
-          自动先上传视频，待上传完成再填写封面/标题/标签/章节 · 绝不自动点击发布
+          {targetPlatform === "bilibili"
+            ? "自动上传时预填标题、简介和标签，传完复核并补全 · 不自动投稿"
+            : "自动先上传视频，待上传完成再填写封面/标题/标签/章节 · 绝不自动点击发布"}
         </p>
 
         {/* Secondary CTAs */}

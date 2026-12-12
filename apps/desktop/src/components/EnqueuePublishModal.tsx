@@ -165,8 +165,8 @@ export function EnqueuePublishModal({
       const skippedCount = res.skipped.length;
       const dispatchSummary =
         dispatchMode === 'concurrent'
-          ? '跨平台并发执行（先上传视频，待传完后自动填写资料）'
-          : `按 ${staggerSeconds}s 错峰串行执行（先上传视频，待传完后自动填写资料）`;
+          ? '跨平台并发执行（自动上传视频并填写资料）'
+          : `按 ${staggerSeconds}s 错峰串行执行（自动上传视频并填写资料）`;
       toast.success(
         `已加入 ${createdCount} 个平台发布队列`,
         skippedCount > 0
@@ -197,7 +197,7 @@ export function EnqueuePublishModal({
       open={open}
       onClose={onClose}
       title="加入自动发布队列"
-      subtitle="支持多平台并发或错峰串行：自动拉起专属 Chrome → 先上传视频 → 等待视频上传完成 → 自动填写资料"
+      subtitle="支持多平台并发或错峰串行，自动打开专属 Chrome 上传视频并填写资料"
       maxWidthClass="max-w-xl"
       footer={
         <>
@@ -402,7 +402,7 @@ export function EnqueuePublishModal({
                 <span>半自动终审（默认推荐）</span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-ink-secondary">
-                先上传视频并等待视频上传完成，再自动填写封面/标题/简介/标签/章节，最后停在发布页等你人工复核并点击发布，0 误发风险。
+                自动上传视频并填写资料，最后停在发布页等你检查并点击发布。B 站可在上传时预填标题、简介和标签，传完再复核。
               </p>
             </button>
 
@@ -420,7 +420,7 @@ export function EnqueuePublishModal({
                 <span>全自动点击发布</span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-ink-secondary">
-                先上传视频并等待视频上传完成，再自动填写全部资料；仅在 0 报错且无验证码/登录拦截时随机停顿后自动点击发布，遇验证立即暂停交给你接管。
+                视频传完后自动填写资料，通过检查后点击发布。遇到错误、关键字段警告或登录验证会暂停，B 站还会检查标签、话题和版权警告。
               </p>
             </button>
           </div>

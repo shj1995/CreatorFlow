@@ -119,6 +119,17 @@ export async function getExtensionSettings(): Promise<ExtensionSettings> {
   return mergeSettings(result[SETTINGS_STORAGE_KEY] as Partial<ExtensionSettings> | undefined);
 }
 
+export function isLocalQueryTarget(settings: ExtensionSettings): boolean {
+  try {
+    const u = new URL(settings.localApiUrl);
+    return settings.mode === "local" && ["http:", "https:"].includes(u.protocol) &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) &&
+      !u.username && !u.password && !u.search && !u.hash && u.pathname === "/";
+  } catch {
+    return false;
+  }
+}
+
 export async function saveExtensionSettings(
   patch: Partial<ExtensionSettings>,
 ): Promise<ExtensionSettings> {
