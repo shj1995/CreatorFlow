@@ -33,6 +33,7 @@ export interface PageAutomationState {
   uploadStatusText?: string;
   hasVideoInput: boolean;
   coverReady: boolean;
+  bilibiliMetadataReady?: boolean;
   chaptersReady: boolean;
   uploadError?: string;
   reason?: string;
@@ -165,6 +166,14 @@ export type BackgroundRequest =
 
 /** Messages handled by the Content Script */
 export type ContentRequest =
+  | {
+      type: "PREFILL_BILIBILI";
+      runId: string;
+      work: Work;
+      options: FillOptions;
+      customSelectors?: Record<string, string>;
+    }
+  | { type: "CANCEL_BILIBILI_PREFILL"; runId: string }
   | { type: "PING_PLATFORM" }
   | { type: "DIAGNOSE_PAGE" }
   | { type: "CAPTURE_CURRENT_URL" }

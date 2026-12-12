@@ -1807,6 +1807,9 @@ export function inspectPlatformPageState(
   // 2. Check active uploading / processing signals BEFORE platform ready checks
   const progressInfo = detectUploadProgress(platform, doc);
   const media = inspectPlatformMediaReadiness(platform, doc, url);
+  const metadataReady = platform === "bilibili" &&
+    queryAllDeep<HTMLInputElement>('input[placeholder*="稿件标题"], .video-title input.input-val', doc)
+      .some((input) => isElementVisible(input) && !input.disabled && !input.readOnly);
 
   if (progressInfo) {
     return {
@@ -1821,6 +1824,7 @@ export function inspectPlatformPageState(
       uploadStatusText: progressInfo.statusText,
       hasVideoInput,
       coverReady: false,
+      ...(metadataReady ? { bilibiliMetadataReady: true } : {}),
       chaptersReady: media.chaptersReady,
     };
   }
@@ -1839,6 +1843,7 @@ export function inspectPlatformPageState(
     uploadStatusText: media.statusText,
     hasVideoInput,
     coverReady: media.coverReady,
+    ...(metadataReady ? { bilibiliMetadataReady: true } : {}),
     chaptersReady: media.chaptersReady,
   };
 }

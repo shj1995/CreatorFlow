@@ -34,6 +34,7 @@ import {
   defaultCheckTabExists,
   isAbortError,
   runUploadThenWaitForReady,
+  startBilibiliPrefill,
   sleepWithSignals,
   waitForTabComplete,
   type UploadWaitTimingOptions,
@@ -45,7 +46,7 @@ const DEFAULT_MAX_CONCURRENT_STREAMS = 2;
 const ATTENTION_FOCUS_DEBOUNCE_MS = 1_500;
 
 export interface RunnerDeps {
-  sendToTabWithInjection: <TResponse>(tabId: number, message: ContentRequest) => Promise<TResponse>;
+  sendToTabWithInjection: <TResponse>(tabId: number, message: ContentRequest, injectIfMissing?: boolean) => Promise<TResponse>;
   broadcastEvent: (event: BroadcastEvent) => void;
   syncSidePanelForTab: (tabId: number, url?: string) => Promise<void>;
   inspectActiveTab: () => Promise<{ platform: PlatformId | null; url: string }>;
@@ -102,6 +103,7 @@ interface ActiveJobRun {
   tabId?: number;
   abortController: AbortController;
   abortReason?: "cancelled" | "tab_closed";
+  prefill?: ReturnType<typeof startBilibiliPrefill>;
   startedAt: number;
 }
 
@@ -591,6 +593,7 @@ export class AccountRunnerController {
         errorMessage: msg,
       });
     } finally {
+      run.prefill?.cancel();
       this.activeRuns.delete(job.id);
       if (this.activePlatformRuns.get(job.platform) === job.id) {
         this.activePlatformRuns.delete(job.platform);
@@ -655,8 +658,10 @@ export class AccountRunnerController {
     tabId: number,
     message: ContentRequest,
     signal: AbortSignal,
-    maxRetries = 2,
+    currentDocumentOnly = false,
   ): Promise<TResponse> {
+    if (currentDocumentOnly) return this.deps.sendToTabWithInjection<TResponse>(tabId, message, false);
+    const maxRetries = 2;
     const checkExists = this.deps.checkTabExists ?? defaultCheckTabExists;
     const waitForLoad = this.deps.waitForTabLoad ?? waitForTabComplete;
     for (let attempt = 0; ; attempt++) {
@@ -859,6 +864,17 @@ export class AccountRunnerController {
       return;
     }
 
+    // Always use complete queue settings for both stages, independent of sidebar toggles.
+    const runId = `job-${job.id}-${Date.now()}`;
+    const fillOptions = {
+      ...createDefaultFillOptions(),
+      uploadVideoSmallOnly: false,
+      tagPlacement:
+        (settings.tagPlacementOverridden
+          ? settings.fillOptions.tagPlacement
+          : (merged.tagPlacement ?? settings.fillOptions.tagPlacement)) ?? "append_newline",
+    };
+
     // Phase 1 & 2 (CONCURRENT across platforms!): Upload video & strictly wait for completion
     const waitResult = await runUploadThenWaitForReady({
       tabId,
@@ -874,6 +890,11 @@ export class AccountRunnerController {
       streamSemaphore: this.videoStreamSemaphore,
       signal,
       timings: this.deps.uploadWaitTimings,
+      onBilibiliFormReady: job.mode === "review" ? () => {
+        run.prefill = startBilibiliPrefill(this.deps.sendToTabWithInjection, tabId, signal, {
+          type: "PREFILL_BILIBILI", runId, work, options: fillOptions, customSelectors: merged.selectors,
+        });
+      } : undefined,
       onStage: (ev) => {
         if (signal.aborted) return;
         this.sendJobProgress({
@@ -902,6 +923,7 @@ export class AccountRunnerController {
     }
 
     if (waitResult.outcome === "needs_attention") {
+      run.prefill?.cancel();
       await this.focusAttentionTab(tabId);
       this.sendJobProgress({
         jobId: job.id,
@@ -947,18 +969,6 @@ export class AccountRunnerController {
         stageMessage: `视频已上传完成，正在智能填充 ${rule.shortName} 封面、标题、简介、标签与章节…`,
       });
 
-      // Queue jobs ALWAYS execute a complete metadata fill (cover, title, desc, tags, original,
-      // chapters, extra, schedule) so temporary debug checkboxes in the Side Panel never cause
-      // an automated publish job to silently skip Original Declaration or Cover/Title!
-      const fillOptions = {
-        ...createDefaultFillOptions(),
-        uploadVideoSmallOnly: false,
-        tagPlacement:
-          (settings.tagPlacementOverridden
-            ? settings.fillOptions.tagPlacement
-            : (merged.tagPlacement ?? settings.fillOptions.tagPlacement)) ?? "append_newline",
-      };
-
       const prepareAssetsFn = this.deps.prepareAssets ?? prepareFillAssets;
       const fillAssets = await prepareAssetsFn(settings, work, platform, {
         uploadCover: fillOptions.uploadCover,
@@ -976,7 +986,7 @@ export class AccountRunnerController {
         tabId,
         {
           type: "EXECUTE_FILL",
-          runId: `job-${job.id}-${Date.now()}`,
+          runId,
           work,
           platform,
           options: fillOptions,
@@ -988,6 +998,7 @@ export class AccountRunnerController {
           customSelectors: merged.selectors,
         },
         signal,
+        !!run.prefill,
       );
 
       if (signal.aborted) {
@@ -1006,6 +1017,7 @@ export class AccountRunnerController {
         return;
       }
 
+      run.prefill?.finish();
       const report = fillRes.report;
 
       // Default `review` (半自动) mode: stop cleanly at ready_to_publish for human review
@@ -1027,7 +1039,8 @@ export class AccountRunnerController {
           ((s.step === "title" ||
             s.step === "shortTitle" ||
             s.step === "cover" ||
-            s.step === "description") &&
+            s.step === "description" ||
+            (platform === "bilibili" && ["copyright", "topic", "tags"].includes(s.step))) &&
             s.status === "warning"),
       );
 

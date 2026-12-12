@@ -710,7 +710,7 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
                   className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-600 dark:bg-slate-800"
                 />
                 <span className="truncate">
-                  {label}
+                  {targetPlatform === "bilibili" && key === "fillOriginal" ? "创作声明" : label}
                   {hint && <span className="ml-0.5 text-[9px] text-slate-400">{hint}</span>}
                 </span>
               </label>
@@ -902,7 +902,9 @@ export const WorkFillView: React.FC<WorkFillViewProps> = ({
         )}
 
         <p className="text-center text-[10px] text-slate-400">
-          自动先上传视频，待上传完成再填写封面/标题/标签/章节 · 绝不自动点击发布
+          {targetPlatform === "bilibili"
+            ? "自动上传时预填标题、简介和标签，传完复核并补全 · 不自动投稿"
+            : "自动先上传视频，待上传完成再填写封面/标题/标签/章节 · 绝不自动点击发布"}
         </p>
 
         {/* Secondary CTAs */}

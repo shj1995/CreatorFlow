@@ -312,6 +312,90 @@ describe("AccountRunnerController — Multi-Platform Concurrency & Resilience", 
     expect(runner.getStatus().activeJobId).toBeNull();
   });
 
+  it.each(["review", "cancel", "captcha", "auto_publish", "copyright", "topic", "tags"])(
+    "binds one Bilibili review prefill to the final fill or cancellation (%s)", async mode => {
+      const ws = new MockWebSocket("ws://local");
+      const seen: ContentRequest[] = [];
+      const noInjection: string[] = [];
+      const warning = ["copyright", "topic", "tags"].includes(mode);
+      let probes = 0;
+      const runner = new AccountRunnerController({
+        getSettings: async () => ({ ...createDefaultExtensionSettings(), accountId: "acc-test" }),
+        createWebSocket: () => ws as unknown as WebSocket,
+        inspectActiveTab: async () => ({ platform: null, url: "" }),
+        syncSidePanelForTab: async () => {},
+        broadcastEvent: () => {},
+        createTab: async () => ({ id: 500, windowId: 1 }),
+        waitForTabLoad: async () => true,
+        checkTabExists: async () => true,
+        focusTab: async () => {},
+        fetchAppSettings: async () => null,
+        prepareAssets: async () => ({
+          coverAsset: null, fourByThreeCoverAsset: null, landscapeCoverAsset: null,
+          portraitCoverAsset: null, videoAsset: null, warnings: [],
+        }),
+        streamVideo: async () => ({
+          ok: true, transferId: "tx", fileName: "video.mp4", mimeType: "video/mp4", sizeBytes: 1024,
+        }),
+        tabPostLoadSettleMs: 1,
+        fillFocusSettleMs: 1,
+        uploadWaitTimings: { pollIntervalMs: 5, postInjectSettleMs: 1, postReadySettleMs: 1, progressThrottleMs: 0 },
+        sendToTabWithInjection: async (_id, msg, inject) => {
+          if (msg.type === "CHECK_PAGE_STATE") {
+            probes++;
+            const idle = probes === 1;
+            const ready = probes > 3 && (mode === "review" || warning);
+            return { ok: true, state: makeState("bilibili", {
+              url: "https://member.bilibili.com/platform/upload/video/frame",
+              uploadPhase: idle ? "idle" : ready ? "ready" : "uploading",
+              uploading: !idle && !ready, videoReady: ready, hasVideoInput: idle,
+              uploadProgress: idle ? null : ready ? 100 : 30,
+              bilibiliMetadataReady: !idle,
+              hasCaptcha: probes > 3 && (mode === "captcha" || mode === "auto_publish"),
+            }) } as never;
+          }
+          seen.push(msg);
+          if (inject === false) noInjection.push(msg.type);
+          if (msg.type === "EXECUTE_UPLOAD_VIDEO") return { ok: true, step: { status: "success" } } as never;
+          if (msg.type === "EXECUTE_FILL") {
+            const report = makeReport(msg.work.id, msg.platform);
+            if (warning) {
+              report.warningCount++;
+              report.steps.push({ step: mode, label: mode, status: "warning", message: "请核对", durationMs: 1 });
+            }
+            return { ok: true, report } as never;
+          }
+          return { ok: true } as never;
+        },
+      });
+      activeRunners.push(runner);
+      await runner.syncWithSettings(false);
+      ws.triggerOpen();
+      const job = makeJob("job-review", "bilibili", { mode: mode === "auto_publish" || warning ? "auto_publish" : "review" });
+      ws.receive({ type: "job.dispatch", payload: { job, work: makeWork() } });
+      if (mode === "cancel") {
+        await waitUntil(() => seen.some(m => m.type === "PREFILL_BILIBILI"));
+        ws.receive({ type: "job.updated", payload: { job: { ...job, status: "cancelled" } } });
+      }
+      await waitUntil(() => runner.getStatus().activeJobs.length === 0);
+      const actions = seen.filter(m => m.type !== "EXECUTE_UPLOAD_VIDEO");
+      if (warning) {
+        expect(actions.map(m => m.type)).toEqual(["EXECUTE_FILL"]);
+        expect(ws.jobProgressFrames().at(-1)?.status).toBe("needs_attention");
+        return;
+      }
+      if (mode === "auto_publish") {
+        expect(actions).toEqual([]);
+        return;
+      }
+      const expected = ["PREFILL_BILIBILI", mode === "review" ? "EXECUTE_FILL" : "CANCEL_BILIBILI_PREFILL"];
+      expect(actions.map(m => m.type)).toEqual(expected);
+      expect(noInjection).toEqual(expected);
+      expect(new Set(actions.map(m => "runId" in m && m.runId)).size).toBe(1);
+      expect(ws.jobProgressFrames().some(f => f.status === "ready_to_publish")).toBe(mode === "review");
+    },
+  );
+
   it("2. synchronously blocks duplicate same-platform dispatch and rolls it back to queued instead of silently dropping", async () => {
     const sockets: MockWebSocket[] = [];
     let releaseFirstFill!: () => void;
