@@ -71,6 +71,7 @@ type PlatformId = "bilibili" | "douyin" | "xiaohongshu" | "channels" | "kuaishou
       "descriptionOverride": "",
       "tagsOverride": [],
       "copyright": "original",
+      "creationStatement": null,
       "reprintSource": "",
       "category": ["科技", "软件应用"],
       "dynamicText": "新视频上线啦，欢迎三连！",
@@ -273,6 +274,8 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 | 分类 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | **系统与状态** | `get_health` | 获取服务健康状态、版本、`ffmpeg`/`ffprobe` 可用性、作品数与 WS 客户端数 |
+| **B 站创作中心** | `bilibili_search_topics` | 按关键词查询投稿话题和活动信息 |
+| | `bilibili_recommend_tags` | 按标题、简介或两者推荐普通标签，可指定子分区 |
 | **作品 CRUD** | `list_works` | 按关键词 `q`、`status`、`platform`、`limit`、`offset` 搜索筛选作品 |
 | | `get_work` | 按 `id` 获取完整作品详情（可选附带 5 平台合规体检报告） |
 | | `create_work` | 创建多平台作品（含 `common`、`platforms` 含小红书章节开关、`notes` 与自动媒体入库） |
@@ -285,9 +288,44 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 | | `reveal_file_in_finder` | 在 macOS Finder 中定位并高亮本地文件 |
 | **校验与发布** | `validate_work` | 对单平台或全部 5 平台执行合规校验（标题/短标题字数、标签、封面、章节含小红书、原创、定时） |
 | | `update_publish_status` | 更新某平台发布状态（`pending`/`filled`/`published`/`failed`）、`publishedUrl` 与 `lastError` |
+| | `list_accounts`, `enqueue_publish_jobs`, `list_publish_jobs` | 查看绑定账号、将作品加入发布队列、查询任务和填表报告 |
 | **模板与日志** | `list_templates`, `create_template`, `apply_template_to_work`, `delete_template` | 管理预设模板并将模板一键套用到指定作品 |
 | | `list_fill_logs` | 查询 Chrome 扩展自动填充历史报告 |
 | **设置与同步** | `get_settings`, `update_settings`, `get_media_stats`, `sync_external_works` | 读写全局设置、查询媒体库存储统计、触发外部 API 同步 |
+
+#### B 站投稿话题与推荐标签
+
+两个只读工具按需将查询参数发往 `member.bilibili.com`。查询不会写入作品、参加活动或启动上传。
+
+**配置登录态**
+
+登录 B 站创作中心后，在浏览器开发者工具的「网络」中刷新页面，从创作中心请求的 Cookie 中复制 `SESSDATA` 原值，保留百分号编码。将 `SESSDATA=<原值>` 单独写入一行 UTF-8 文本，限制为仅自己可读。请勿把 Cookie 放入工具参数、聊天记录或仓库。
+
+- 默认文件为 Windows 的 `%APPDATA%\CreatorFlow\bilibili.cookie`、macOS 的 `~/Library/Application Support/CreatorFlow/bilibili.cookie` 或 Linux 的 `$XDG_DATA_HOME/CreatorFlow/bilibili.cookie`（通常在 `~/.local/share` 下）。
+- 可用 `CREATORFLOW_BILIBILI_COOKIE_FILE` 指定其他文件。执行查询的进程每次调用时读取文件。Stdio 转发到桌面端时，在桌面端配置。能调用 MCP 的客户端都可使用这份登录态查询，请限制访问并配置 API Key。
+
+**查询与回读**
+
+以下为 `tools/call` 的 `params` 示例，读取 `result.structuredContent`。写入前请替换作品 ID，按实际结果选择话题和标签。
+
+```jsonl
+{"name":"bilibili_search_topics","arguments":{"keyword":"自然观察","pageSize":5}}
+{"name":"bilibili_recommend_tags","arguments":{"title":"怎样用相机记录春天的鸟类","description":"观察公园鸟类的习性和鸣叫。"}}
+{"name":"update_work","arguments":{"id":"<作品 ID>","platforms":{"bilibili":{"activityTag":"<话题完整名称>","tagsOverride":["摄影","鸟类"]}}}}
+{"name":"get_work","arguments":{"id":"<作品 ID>"}}
+```
+
+- `bilibili_search_topics` 要求 `keyword` 为 1–100 个字符。`pageSize` 为 1–50，默认 10。`offset` 是跳过的条目数，默认 0。返回 `topics[]`、`tips` 和 `pageInfo.{offset,hasMore}`。核对活动规则后将 `topics[].name` 写入 `activityTag`。
+- `bilibili_recommend_tags` 至少需要一个非空字段，`title` 最多 80 个字符，`description` 最多 2000 个字符。可传已知的子分区 ID `subtypeId`（正整数）。返回按原顺序去重的 `tags[]`。选了话题时另选至多 9 个普通标签。
+- 两个 GET 请求带创作中心 Referer 和 `SESSDATA`，当前接口无需 WBI 签名或 CSRF 参数。接口参考[话题搜索](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L301-L417)和[标签推荐](https://github.com/BACNext/bilibili-API-collect-backup/blob/cfc5fddcc8a94b74d91970bb5b4eaeb349addc47/docs/creativecenter/upload.md#L807-L902)。
+- 失败时 `result.isError=true`。`structuredContent.kind` 区分 `invalidArguments`、`configuration`、`network`、`response` 和 `bilibili`。站点错误保留 `httpStatus`、`code`、过滤后的 `message` 和可用的 `requestId`。单次超时 15 秒，不重试、不跟随重定向。遇到风控请停止调用，在站内处理。
+
+**预填与人工终审**
+
+- `platforms.bilibili.creationStatement` 可选 `ai_generated`（含 AI 生成内容）或 `none`（内容无需标注）。更新时省略保留原值，传 `null` 清空。声明与转载权限冲突时保留页面设置并提示核对。
+- 扩展已配对、队列已开启且已登录 B 站时，可调用 `enqueue_publish_jobs`，传入 `{"workIds":["<作品 ID>"],"platforms":["bilibili"],"mode":"review"}`。**这会打开新标签页并真实上传视频**。已有上传时请在原页面使用「仅填充资料」。
+- 侧栏一键上传与 `review` 队列会在上传期间尝试预填标题、简介和普通标签，完成后复核。话题仅选唯一同名结果，保留手动选择。封面保存结果不明时请核对页面，避免重复上传。
+- 用 `list_publish_jobs` 按 `workId` 查询并核对任务 ID。`ready_to_publish` 表示等待人工终审，投稿前请检查 `fillReport.steps` 中的警告和错误。B 站自动发布模式遇到标签、话题或版权步骤的警告也会暂停。
 
 ### 4.4 MCP Resources 与 Prompts
 

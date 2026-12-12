@@ -16,7 +16,7 @@ Prepare a video's metadata once on your desktop, then fill in the upload forms o
 
 <p align="center"><img src="docs/images/editor.png" alt="CreatorFlow work editor with live per-platform checks" width="900"></p>
 
-CreatorFlow has two parts: a **desktop app** (Windows / macOS, built with Tauri + Rust) that manages your works, videos and covers, and a **Chrome extension** that reads those works on each platform's upload page and fills in the form. Both run on your own computer; no data goes through any third-party server.
+CreatorFlow has two parts: a **desktop app** (Windows / macOS, built with Tauri + Rust) that manages your works, videos and covers, and a **Chrome extension** that reads those works on each platform's upload page and fills in the form. They exchange work data over a local API on your computer.
 
 > The app's interface is in Chinese, as are the supported platforms. This page is a short overview; the [Chinese README](README.md) has the full guide.
 
@@ -55,7 +55,7 @@ A stdio binary, `creatorflow-mcp`, ships with the app and also works when the ap
 
 ## Privacy
 
-Your database and media stay on your machine, and the code contains no analytics or telemetry. The local API listens on `127.0.0.1` only. The extension asks for access to all sites because it can pull works from a custom external API of your choice; without that, it only talks to the local desktop app and acts only on the five platforms' creator pages.
+Your database and media stay on your machine, and the code contains no analytics or telemetry. The local API listens on `127.0.0.1` by default. The optional [Bilibili MCP tools](docs/API.md#b-站投稿话题与推荐标签) read a local session file and send the supplied keyword, title, description or subcategory ID to `member.bilibili.com` only when invoked. The extension asks for access to all sites because it can pull works from a custom external API of your choice; without that, it only talks to the local desktop app and acts only on the five platforms' creator pages.
 
 ## Disclaimer
 
