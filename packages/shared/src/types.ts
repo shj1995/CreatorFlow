@@ -72,6 +72,8 @@ export interface BilibiliConfig {
   descriptionOverride?: string;
   tagsOverride?: string[];
   copyright: "original" | "reprint";
+  /** Omit to keep the existing choice on update, or send null to clear it. */
+  creationStatement?: "ai_generated" | "none" | null;
   reprintSource?: string;
   /** Partition hierarchy, e.g. ["科技", "软件应用"] */
   category: string[];

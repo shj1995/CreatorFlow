@@ -283,6 +283,7 @@ export function resolvePlatformPayload(
       collection = cfg.collection?.trim() || undefined;
       extra = {
         copyright: cfg.copyright ?? (common.isOriginal ? "original" : "reprint"),
+        creationStatement: cfg.creationStatement ?? undefined,
         reprintSource: cfg.reprintSource?.trim() || undefined,
         category: cfg.category ?? [],
         dynamicText: cfg.dynamicText?.trim() || undefined,
