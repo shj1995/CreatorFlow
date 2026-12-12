@@ -963,6 +963,17 @@ async fn mcp_http_handler(
         }
     };
 
+    // A simple cross-origin POST can still reach a handler even without CORS read access.
+    if headers.get(header::ORIGIN).is_some_and(|origin| !is_allowed_origin(origin)) {
+        let calls = payload.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&payload));
+        if calls.iter().any(|call| {
+            call["method"] == "tools/call"
+                && call["params"]["name"].as_str().is_some_and(|name| name.starts_with("bilibili_"))
+        }) {
+            return Err(AppError::Forbidden("Untrusted browser query origin".to_string()));
+        }
+    }
+
     let is_initialize = payload
         .get("method")
         .and_then(|v| v.as_str())
@@ -1305,6 +1316,7 @@ async fn clear_finished_publish_jobs(
 struct WsClientGuard {
     state: AppState,
     extension_client_id: Option<String>,
+    direct_tx: mpsc::UnboundedSender<WsEvent>,
 }
 
 impl Drop for WsClientGuard {
@@ -1315,7 +1327,9 @@ impl Drop for WsClientGuard {
             .fetch_sub(1, Ordering::Relaxed)
             .saturating_sub(1);
         if let Some(ref cid) = self.extension_client_id {
-            self.state.unregister_extension_session(cid);
+            if !self.state.unregister_extension_session(cid, &self.direct_tx) {
+                return;
+            }
             self.state.broadcast(
                 "extension.heartbeat",
                 json!({
@@ -1328,8 +1342,13 @@ impl Drop for WsClientGuard {
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+async fn ws_handler(ws: WebSocketUpgrade, headers: HeaderMap, State(state): State<AppState>) -> Response {
+    // Browsers set Origin on WebSocket handshakes. A web page cannot opt itself
+    // into receiving private queries by claiming to be an extension.
+    let extension_origin = headers.get(header::ORIGIN).is_none_or(|origin| {
+        origin.as_bytes().starts_with(b"chrome-extension://")
+    });
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, extension_origin))
 }
 
 async fn handle_incoming_job_progress(state: &AppState, payload: Value) {
@@ -1406,15 +1425,16 @@ async fn handle_incoming_job_progress(state: &AppState, payload: Value) {
     }
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: AppState) {
+async fn handle_ws_connection(socket: WebSocket, state: AppState, extension_origin: bool) {
     state.ws_clients.fetch_add(1, Ordering::Relaxed);
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<WsEvent>();
     let mut guard = WsClientGuard {
         state: state.clone(),
         extension_client_id: None,
+        direct_tx: direct_tx.clone(),
     };
 
     let mut rx = state.ws_tx.subscribe();
-    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<WsEvent>();
     let (mut sender, mut receiver) = socket.split();
 
     loop {
@@ -1447,7 +1467,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
                             let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                             match msg_type {
                                 "ping" => {
@@ -1496,7 +1516,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
 
                                     if let Some(prev_cid) = &guard.extension_client_id {
                                         if prev_cid != &client_id {
-                                            state.unregister_extension_session(prev_cid);
+                                            state.unregister_extension_session(prev_cid, &direct_tx);
                                         }
                                     }
                                     guard.extension_client_id = Some(client_id.clone());
@@ -1508,16 +1528,23 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                                             json!(state.ws_clients.load(Ordering::Relaxed)),
                                         );
                                     }
+                                    let bilibili_query = extension_origin && payload["bilibiliQuery"] == true;
                                     state.broadcast("extension.heartbeat", payload);
 
-                                    state.register_extension_session(
+                                    state.register_ws_session(
                                         client_id.clone(),
                                         account_id.clone(),
                                         platform,
                                         url,
                                         ext_version,
                                         direct_tx.clone(),
+                                        bilibili_query,
                                     );
+                                }
+                                "bilibili.result" => {
+                                    if let Some(client_id) = &guard.extension_client_id {
+                                        state.resolve_bilibili_query(client_id, &direct_tx, &mut val["payload"]);
+                                    }
                                 }
                                 "job.progress" => {
                                     let payload = val

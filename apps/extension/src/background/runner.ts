@@ -25,15 +25,18 @@ import type {
 } from "../shared/messages";
 import {
   getExtensionSettings,
+  isLocalQueryTarget,
   saveExtensionSettings,
   type ExtensionSettings,
 } from "../shared/storage";
+import { classifyBilibiliReply, queryBilibili, type BilibiliReply } from "./bilibili-query";
 import {
   AbortError,
   AsyncSemaphore,
   defaultCheckTabExists,
   isAbortError,
   runUploadThenWaitForReady,
+  startBilibiliPrefill,
   sleepWithSignals,
   waitForTabComplete,
   type UploadWaitTimingOptions,
@@ -45,7 +48,7 @@ const DEFAULT_MAX_CONCURRENT_STREAMS = 2;
 const ATTENTION_FOCUS_DEBOUNCE_MS = 1_500;
 
 export interface RunnerDeps {
-  sendToTabWithInjection: <TResponse>(tabId: number, message: ContentRequest) => Promise<TResponse>;
+  sendToTabWithInjection: <TResponse>(tabId: number, message: ContentRequest, injectIfMissing?: boolean) => Promise<TResponse>;
   broadcastEvent: (event: BroadcastEvent) => void;
   syncSidePanelForTab: (tabId: number, url?: string) => Promise<void>;
   inspectActiveTab: () => Promise<{ platform: PlatformId | null; url: string }>;
@@ -102,6 +105,7 @@ interface ActiveJobRun {
   tabId?: number;
   abortController: AbortController;
   abortReason?: "cancelled" | "tab_closed";
+  prefill?: ReturnType<typeof startBilibiliPrefill>;
   startedAt: number;
 }
 
@@ -154,6 +158,8 @@ export class AccountRunnerController {
   private boundApiUrl = "";
   private boundApiKey = "";
   private cachedSettings: ExtensionSettings | null = null;
+  private queryStatus: RunnerStatusSnapshot["bilibiliQueryStatus"] = "idle";
+  private readonly queries = new Map<string, AbortController>();
 
   // Concurrent multi-platform active job tracking (serialized strictly per platform)
   private readonly activeRuns = new Map<string, ActiveJobRun>();
@@ -218,6 +224,7 @@ export class AccountRunnerController {
 
     return {
       connected: this.ws?.readyState === WebSocket.OPEN,
+      bilibiliQueryStatus: this.queryStatus,
       accountId: this.cachedSettings?.accountId ?? (this.boundAccountId || "acc-default"),
       accountName: this.cachedSettings?.accountName ?? "默认账号",
       enabled:
@@ -297,6 +304,7 @@ export class AccountRunnerController {
   }
 
   private disconnect(): void {
+    this.cancelBilibiliQueries();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -345,7 +353,7 @@ export class AccountRunnerController {
       };
 
       socket.onmessage = (ev) => {
-        this.handleWsMessage(String(ev.data));
+        if (this.ws === socket) this.handleWsMessage(String(ev.data));
       };
 
       socket.onerror = () => {
@@ -355,6 +363,7 @@ export class AccountRunnerController {
       socket.onclose = () => {
         if (this.ws === socket) {
           this.ws = null;
+          this.cancelBilibiliQueries();
           if (this.heartbeatTimer) {
             clearInterval(this.heartbeatTimer);
             this.heartbeatTimer = null;
@@ -378,14 +387,16 @@ export class AccountRunnerController {
   }
 
   async sendHelloOrHeartbeat(type: "extension.hello" | "extension.heartbeat"): Promise<void> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const socket = this.ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
     try {
-      const settings = this.cachedSettings ?? (await this.loadSettings());
       const tab = await this.deps.inspectActiveTab();
+      const settings = this.cachedSettings;
+      if (!settings || socket !== this.ws) return;
       const manifestVersion =
         (typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.()?.version : undefined) ??
         "0.2.0";
-      this.ws.send(
+      socket.send(
         JSON.stringify({
           type,
           timestamp: new Date().toISOString(),
@@ -395,11 +406,55 @@ export class AccountRunnerController {
             platform: tab.platform,
             url: tab.url,
             extensionVersion: manifestVersion,
+            bilibiliQuery: this.canQueryBilibili(settings),
           },
         }),
       );
     } catch {
       // ignore transient ws send errors
+    }
+  }
+
+  private canQueryBilibili(settings: ExtensionSettings): boolean {
+    return !!settings.accountId.trim() && settings.enableBackgroundRunner &&
+      isLocalQueryTarget(settings) && settings.accountId === this.boundAccountId &&
+      settings.localApiUrl === this.boundApiUrl && settings.localApiKey === this.boundApiKey;
+  }
+
+  private cancelBilibiliQueries(): void {
+    for (const controller of this.queries.values()) controller.abort();
+    this.queries.clear();
+    this.queryStatus = "idle";
+  }
+
+  private async handleBilibiliQuery(payload: unknown): Promise<void> {
+    const socket = this.ws;
+    if (!socket || !payload || typeof payload !== "object") return;
+    const { requestId, accountId, tool, args } = payload as Record<string, unknown>;
+    if (accountId !== this.boundAccountId || typeof requestId !== "string" ||
+        !requestId || requestId.length > 64 || typeof tool !== "string" || this.queries.has(requestId)) return;
+    const respond = (reply: BilibiliReply) => {
+      if (socket === this.ws && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "bilibili.result", payload: { requestId, accountId, reply } }));
+      }
+    };
+    if (!this.cachedSettings || !this.canQueryBilibili(this.cachedSettings)) return respond({ error: "disabled" });
+    if (this.queries.size >= 4) return respond({ error: "busy" });
+    const controller = new AbortController();
+    this.queries.set(requestId, controller);
+    try {
+      if (!this.canQueryBilibili(await this.loadSettings()) || controller.signal.aborted) return;
+      const reply = await queryBilibili(tool, args, controller.signal);
+      const current = await this.loadSettings();
+      if (controller.signal.aborted || socket !== this.ws || !this.canQueryBilibili(current)) return;
+      respond(reply);
+      const status = classifyBilibiliReply(reply);
+      if (status !== this.queryStatus) {
+        this.queryStatus = status;
+        this.emitStatus();
+      }
+    } finally {
+      if (this.queries.get(requestId) === controller) this.queries.delete(requestId);
     }
   }
 
@@ -483,6 +538,13 @@ export class AccountRunnerController {
     try {
       const parsed = JSON.parse(raw) as { type?: string; payload?: unknown };
       if (!parsed.type) return;
+      if (parsed.type === "bilibili.query") {
+        void this.handleBilibiliQuery(parsed.payload).catch(() => {
+          this.queryStatus = "error";
+          this.emitStatus();
+        });
+        return;
+      }
 
       if (parsed.type === "job.updated" && parsed.payload && typeof parsed.payload === "object") {
         const job = (parsed.payload as { job?: { id?: string; status?: string } }).job;
@@ -591,6 +653,7 @@ export class AccountRunnerController {
         errorMessage: msg,
       });
     } finally {
+      run.prefill?.cancel();
       this.activeRuns.delete(job.id);
       if (this.activePlatformRuns.get(job.platform) === job.id) {
         this.activePlatformRuns.delete(job.platform);
@@ -655,8 +718,10 @@ export class AccountRunnerController {
     tabId: number,
     message: ContentRequest,
     signal: AbortSignal,
-    maxRetries = 2,
+    currentDocumentOnly = false,
   ): Promise<TResponse> {
+    if (currentDocumentOnly) return this.deps.sendToTabWithInjection<TResponse>(tabId, message, false);
+    const maxRetries = 2;
     const checkExists = this.deps.checkTabExists ?? defaultCheckTabExists;
     const waitForLoad = this.deps.waitForTabLoad ?? waitForTabComplete;
     for (let attempt = 0; ; attempt++) {
@@ -859,6 +924,17 @@ export class AccountRunnerController {
       return;
     }
 
+    // Always use complete queue settings for both stages, independent of sidebar toggles.
+    const runId = `job-${job.id}-${Date.now()}`;
+    const fillOptions = {
+      ...createDefaultFillOptions(),
+      uploadVideoSmallOnly: false,
+      tagPlacement:
+        (settings.tagPlacementOverridden
+          ? settings.fillOptions.tagPlacement
+          : (merged.tagPlacement ?? settings.fillOptions.tagPlacement)) ?? "append_newline",
+    };
+
     // Phase 1 & 2 (CONCURRENT across platforms!): Upload video & strictly wait for completion
     const waitResult = await runUploadThenWaitForReady({
       tabId,
@@ -874,6 +950,11 @@ export class AccountRunnerController {
       streamSemaphore: this.videoStreamSemaphore,
       signal,
       timings: this.deps.uploadWaitTimings,
+      onBilibiliFormReady: job.mode === "review" ? () => {
+        run.prefill = startBilibiliPrefill(this.deps.sendToTabWithInjection, tabId, signal, {
+          type: "PREFILL_BILIBILI", runId, work, options: fillOptions, customSelectors: merged.selectors,
+        });
+      } : undefined,
       onStage: (ev) => {
         if (signal.aborted) return;
         this.sendJobProgress({
@@ -902,6 +983,7 @@ export class AccountRunnerController {
     }
 
     if (waitResult.outcome === "needs_attention") {
+      run.prefill?.cancel();
       await this.focusAttentionTab(tabId);
       this.sendJobProgress({
         jobId: job.id,
@@ -947,18 +1029,6 @@ export class AccountRunnerController {
         stageMessage: `视频已上传完成，正在智能填充 ${rule.shortName} 封面、标题、简介、标签与章节…`,
       });
 
-      // Queue jobs ALWAYS execute a complete metadata fill (cover, title, desc, tags, original,
-      // chapters, extra, schedule) so temporary debug checkboxes in the Side Panel never cause
-      // an automated publish job to silently skip Original Declaration or Cover/Title!
-      const fillOptions = {
-        ...createDefaultFillOptions(),
-        uploadVideoSmallOnly: false,
-        tagPlacement:
-          (settings.tagPlacementOverridden
-            ? settings.fillOptions.tagPlacement
-            : (merged.tagPlacement ?? settings.fillOptions.tagPlacement)) ?? "append_newline",
-      };
-
       const prepareAssetsFn = this.deps.prepareAssets ?? prepareFillAssets;
       const fillAssets = await prepareAssetsFn(settings, work, platform, {
         uploadCover: fillOptions.uploadCover,
@@ -976,7 +1046,7 @@ export class AccountRunnerController {
         tabId,
         {
           type: "EXECUTE_FILL",
-          runId: `job-${job.id}-${Date.now()}`,
+          runId,
           work,
           platform,
           options: fillOptions,
@@ -988,6 +1058,7 @@ export class AccountRunnerController {
           customSelectors: merged.selectors,
         },
         signal,
+        !!run.prefill,
       );
 
       if (signal.aborted) {
@@ -1006,6 +1077,7 @@ export class AccountRunnerController {
         return;
       }
 
+      run.prefill?.finish();
       const report = fillRes.report;
 
       // Default `review` (半自动) mode: stop cleanly at ready_to_publish for human review
@@ -1027,7 +1099,8 @@ export class AccountRunnerController {
           ((s.step === "title" ||
             s.step === "shortTitle" ||
             s.step === "cover" ||
-            s.step === "description") &&
+            s.step === "description" ||
+            (platform === "bilibili" && ["copyright", "topic", "tags"].includes(s.step))) &&
             s.status === "warning"),
       );
 

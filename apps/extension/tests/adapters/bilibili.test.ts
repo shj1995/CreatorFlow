@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bilibiliAdapter, prepareBilibiliChapters } from "../../src/content/adapters/bilibili";
+import {
+  bilibiliAdapter, prepareBilibiliChapters, prefillBilibiliMetadata, type BilibiliFillContext,
+} from "../../src/content/adapters/bilibili";
 import { setDomEngineFastMode } from "../../src/content/core/dom-engine";
 import {
   createDummyImageAsset,
@@ -455,6 +457,230 @@ describe("bilibiliAdapter", () => {
   afterEach(() => {
     setDomEngineFastMode(false);
     document.body.innerHTML = "";
+  });
+
+  function uploadForm() {
+    const live = mountBilibili2026LiveDom(document);
+    const work = createTestWork();
+    work.platforms.bilibili = {
+      creationStatement: "ai_generated", copyright: "original", allowReprint: false, category: [],
+    };
+    const ctx: BilibiliFillContext = {
+      work, doc: document, bilibiliEdits: new Set(),
+      options: createFullFillOptions({
+        uploadCover: false, fillSchedule: false, fillChapters: false, fillExtra: false,
+      }),
+    };
+    const title = document.querySelector<HTMLInputElement>(".video-title input")!;
+    const desc = document.querySelector<HTMLElement>(".desc-text .ql-editor")!;
+    const tagInput = document.querySelector<HTMLInputElement>(".tag-input-wrp input")!;
+    return { live, ctx, work, title, desc, tagInput };
+  }
+
+  it.each(["late", "stuck", "disabled", "publish"])(
+    "waits for a stable cover action after the topic and never repeats a save (%s)", async mode => {
+      vi.useFakeTimers();
+      setDomEngineFastMode(false);
+      try {
+        const { live, ctx, work } = uploadForm();
+        ctx.options.uploadCover = ctx.options.fillExtra = true;
+        ctx.options.fillOriginal = false;
+        work.platforms.bilibili.activityTag = "自然观察";
+        ctx.fourByThreeCoverAsset = createDummyImageAsset("4x3.jpg");
+        ctx.landscapeCoverAsset = createDummyImageAsset("16x9.jpg");
+        document.body.insertAdjacentHTML("beforeend", '<div class="activity-list"><button>自然观察</button></div>');
+        const topicButton = document.querySelector(".activity-list button")!;
+        const topicClick = vi.fn(() => topicButton.setAttribute("aria-selected", "true"));
+        topicButton.addEventListener("click", topicClick);
+        const saves = vi.fn();
+        document.querySelector(".cover-empty-pill")!.addEventListener("click", () => {
+          const modal = document.querySelector<HTMLElement>(".cover-editor")!;
+          const button = modal.querySelector<HTMLElement>(".button.submit")!;
+          if (mode === "publish") button.textContent = "立即投稿";
+          button.setAttribute("aria-disabled", "true");
+          if (mode !== "disabled") setTimeout(() => button.removeAttribute("aria-disabled"), 3100);
+          button.addEventListener("click", e => {
+            e.stopImmediatePropagation();
+            saves(button.getAttribute("aria-disabled"));
+            if (mode === "late") setTimeout(() => modal.remove(), 8500);
+          }, true);
+        });
+        const pending = bilibiliAdapter.fill(ctx);
+        await vi.advanceTimersByTimeAsync(35_000);
+        const report = await pending;
+        expect(topicClick).toHaveBeenCalledOnce();
+        expect(report.steps.find(s => s.step === "topic")?.status).toBe("success");
+        expect(report.steps.at(-1)).toMatchObject({ step: "cover", status: mode === "late" ? "success" : "warning" });
+        expect(saves.mock.calls).toEqual(mode === "disabled" || mode === "publish" ? [] : [[null]]);
+        expect(live.state.publishClicks).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+  it("overlaps only metadata with upload, then verifies once and applies the AI statement", async () => {
+    const { live, ctx, work, title, desc, tagInput } = uploadForm();
+    title.value = "demo";
+    const writes = vi.fn();
+    title.addEventListener("input", writes);
+    desc.addEventListener("input", writes);
+    tagInput.addEventListener("keydown", writes);
+    await prefillBilibiliMetadata(ctx, new AbortController().signal);
+    expect(live.getTitle()).toBe(work.common.title);
+    expect(live.getDesc()).toBe(work.common.description);
+    expect(live.state.tags).toEqual(expect.arrayContaining(work.common.tags));
+    expect(live.state.statementOption).toBe("内容无需标注");
+    expect(live.state.coverSaved).toBe(false);
+    writes.mockClear();
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(writes).not.toHaveBeenCalled();
+    expect(report.steps.find(s => s.step === "copyright")?.status).toBe("success");
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.tags).toEqual(work.common.tags);
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it("repairs a filename reset but keeps edited text and a manually deleted tag", async () => {
+    const { live, ctx, work, title, desc } = uploadForm();
+    await prefillBilibiliMetadata(ctx, new AbortController().signal);
+    title.value = "demo.mp4";
+    desc.textContent = "上传时改的简介";
+    ctx.bilibiliEdits!.add("tags");
+    const last = Array.from(document.querySelectorAll(".tag-pre-wrp .close")).pop()!;
+    last.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.getTitle()).toBe(work.common.title);
+    expect(live.getDesc()).toBe("上传时改的简介");
+    expect(live.state.tags).not.toContain(work.common.tags.at(-1));
+    expect(report.steps.find(s => s.step === "description")?.status).toBe("warning");
+    expect(report.steps.find(s => s.step === "tags")?.status).toBe("warning");
+  });
+
+  it("cancels before Enter, obeys disabled fields and custom selectors, and leaves manual input intact", async () => {
+    const { live, ctx, tagInput } = uploadForm();
+    ctx.options.fillTitle = false;
+    ctx.customSelectors = { description: ".custom-editor" };
+    const ctrl = new AbortController();
+    const pending = prefillBilibiliMetadata(ctx, ctrl.signal);
+    expect(tagInput.value).not.toBe("");
+    tagInput.value = "手写";
+    ctrl.abort();
+    await pending;
+    expect(live.state.tags).toEqual(["数学", "初中"]);
+    expect(tagInput.value).toBe("手写");
+    expect(live.getDesc()).toBe("");
+    expect(live.getTitle()).toBe("");
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it.each(["reset", "twice", "late", "typed", "accepted", "manual"])(
+    "handles tag field changes before and after Enter in a queue fill (%s)", async mode => {
+      const { ctx, work, live, tagInput } = uploadForm();
+      if (mode !== "manual") delete ctx.bilibiliEdits;
+      const tag = "植物";
+      work.common.tags = ["数学", "初中", tag, "多模态"];
+      const keys: string[] = [];
+      let writes = 0;
+      tagInput.addEventListener("input", () => {
+        if (tagInput.value !== tag) return;
+        writes++;
+        if (mode === "late" || (writes > 1 && mode !== "twice")) return;
+        tagInput.value = "";
+        if (mode === "manual") ctx.bilibiliEdits!.add("tags");
+        if (mode === "typed") setTimeout(() => { tagInput.value = "手动输入"; }, 18);
+        if (mode === "accepted") setTimeout(() => {
+          tagInput.value = tag;
+          tagInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+        }, 18);
+      });
+      tagInput.addEventListener("keydown", () => keys.push(tagInput.value), true);
+      if (mode === "late") tagInput.addEventListener("keydown", () => {
+        if (keys.length !== 1) return;
+        tagInput.value = tag;
+        setTimeout(() => { tagInput.value = ""; }, 24);
+      });
+      const report = await bilibiliAdapter.fill(ctx);
+      const step = report.steps.find(s => s.step === "tags")!;
+      const ok = ["reset", "late", "accepted"].includes(mode);
+      expect(step.status).toBe(ok ? "success" : "warning");
+      expect(writes).toBe(["reset", "twice"].includes(mode) ? 2 : 1);
+      expect(keys).toEqual(ok ? [tag, "多模态"] : []);
+      expect(live.state.tags).toEqual(ok ? work.common.tags : ["数学", "初中"]);
+      if (mode === "typed") expect(tagInput.value).toBe("手动输入");
+      if (mode === "twice") expect(step.message).toContain("缺少：植物、多模态");
+      if (mode === "reset") expect(step.message).toContain("补写一次");
+      expect(live.state.publishClicks).toBe(0);
+    });
+
+  it("reserves a topic slot, does not toggle an existing topic and keeps AI separate from rights", async () => {
+    const { live, ctx, work } = uploadForm();
+    ctx.options.fillExtra = true;
+    work.platforms.bilibili.activityTag = "自然观察";
+    work.common.tags = Array.from({ length: 10 }, (_, i) => "标签" + i);
+    document.body.insertAdjacentHTML("beforeend",
+      '<div class="tag-topic-list"><div class="hot-tag-item"><span>自然观察</span></div></div>');
+    const select = vi.fn(() => document.querySelector(".tag-pre-wrp")!.insertAdjacentHTML("beforeend",
+      '<div class="label-item-v2-container"><i class="topic-icon"></i><p class="label-item-v2-content">自然观察</p><button class="close"></button></div>'));
+    document.querySelector(".tag-topic-list .hot-tag-item")!.addEventListener("click", select);
+    const first = await bilibiliAdapter.fill(ctx);
+    expect(first.steps.find(s => s.step === "topic")?.status).toBe("success");
+    expect(first.steps.find(s => s.step === "tags")?.message).toContain("标签9");
+    expect(live.state.tags).toEqual(work.common.tags.slice(0, 9));
+    const remove = vi.fn();
+    document.querySelector(".topic-icon")!.parentElement!.querySelector(".close")!.addEventListener("click", remove);
+    const again = await bilibiliAdapter.fill(ctx);
+    expect(again.steps.find(s => s.step === "topic")?.status).toBe("success");
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it("preserves a manual AI choice when unspecified, and switches only on explicit none", async () => {
+    const { live, ctx, work } = uploadForm();
+    await bilibiliAdapter.fill(ctx);
+    work.platforms.bilibili.creationStatement = null;
+    ctx.options.fillExtra = true;
+    await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+    work.platforms.bilibili.creationStatement = "none";
+    await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("内容无需标注");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+  });
+
+  it("can operate a separate reprint checkbox without altering the AI option", async () => {
+    const { live, ctx, work } = uploadForm();
+    ctx.options.fillExtra = true;
+    document.body.insertAdjacentHTML("beforeend",
+      '<label><input type="checkbox" id="independent-rights">未经作者授权 禁止转载</label>');
+    const rights = document.querySelector<HTMLInputElement>("#independent-rights")!;
+    await bilibiliAdapter.fill(ctx);
+    expect(rights.checked).toBe(true);
+    work.platforms.bilibili.allowReprint = true;
+    await bilibiliAdapter.fill(ctx);
+    expect(rights.checked).toBe(false);
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it.each(["missing", "ignored", "conflict", "absent", "locked"])("reports %s declaration without false success or fallback", async (mode) => {
+    const { live, ctx, work } = uploadForm();
+    const ai = document.querySelectorAll(".creation-statement-container .bcc-option")[1];
+    if (mode === "missing") ai.remove();
+    if (mode === "ignored") ai.replaceWith(ai.cloneNode(true));
+    if (mode === "conflict") work.platforms.bilibili.copyright = "reprint";
+    if (mode === "locked") document.querySelector<HTMLElement>(".auth-content")!.click();
+    if (mode === "absent") document.querySelector(".creation-statement-container")!.remove();
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(report.steps.find(s => s.step === "copyright")?.status).toBe("warning");
+    expect(live.state.statementOption).toBe("内容无需标注");
+    expect(live.state.selfMadeNoReprint).toBe(mode === "locked");
+    expect(live.state.publishClicks).toBe(0);
   });
 
   it("fills all Bilibili fields end-to-end (cover crop modal, title, original, cascader category, tags, desc, chapters, dynamic, collection, interactions, schedule, small video) and NEVER clicks publish", async () => {
