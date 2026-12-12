@@ -611,7 +611,7 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
         .unwrap();
     assert_eq!(notif_res.status(), StatusCode::ACCEPTED);
 
-    // 3. tools/list -> all 22 tools registered
+    // 3. tools/list -> expected tools registered
     let (st, list_tools) = post_json(
         &app,
         "/mcp",
@@ -626,6 +626,8 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     for expected in [
+        "bilibili_search_topics",
+        "bilibili_recommend_tags",
         "get_health",
         "list_works",
         "get_work",
@@ -650,6 +652,19 @@ async fn test_mcp_streamable_http_full_toolset_resources_prompts_and_auth() {
         "reveal_file_in_finder",
     ] {
         assert!(tool_names.contains(&expected), "Missing MCP tool: {expected}");
+    }
+
+    // Invalid Bilibili input must fail locally, even on machines with a configured session.
+    for name in ["bilibili_search_topics", "bilibili_recommend_tags"] {
+        let (st, rpc) = post_json(
+            &app,
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":name,"method":"tools/call","params":{"name":name,"arguments":{}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rpc["result"]["isError"], true);
+        assert_eq!(rpc["result"]["structuredContent"]["kind"], "invalidArguments");
     }
 
     // 4. tools/call -> create_work + verify live WS broadcast

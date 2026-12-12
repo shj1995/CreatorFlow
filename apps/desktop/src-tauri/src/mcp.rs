@@ -19,6 +19,8 @@ use crate::models::{
 };
 use crate::state::AppState;
 
+mod bilibili;
+
 pub const MCP_PROTOCOL_LATEST: &str = "2025-03-26";
 pub const MCP_PROTOCOL_FALLBACK: &str = "2024-11-05";
 
@@ -993,6 +995,16 @@ async fn handle_tools_call(
         .unwrap_or_else(|| json!({}));
 
     let outcome: AppResult<Value> = match name {
+        bilibili::SEARCH | bilibili::TAGS => {
+            return Ok(match bilibili::query(name, &args).await {
+                Ok(data) => tool_ok(data),
+                Err(error) => {
+                    let mut result = tool_err(error.to_string());
+                    result["structuredContent"] = error;
+                    result
+                }
+            });
+        }
         "get_health" => exec_get_health(state).await,
         "list_works" => exec_list_works(state, &args).await,
         "get_work" => exec_get_work(state, &args).await,
@@ -1846,7 +1858,12 @@ pub fn mcp_prompts_catalog() -> Value {
 }
 
 pub fn mcp_tools_catalog() -> Value {
+    let bilibili_fields = "Set bilibili.activityTag to an exact name from bilibili_search_topics. \
+        With a topic, include at most 9 ordinary tags in tagsOverride. Set creationStatement to \
+        ai_generated or none, omit to keep the current choice, or clear with null. Review reprint rights separately.";
     json!([
+        bilibili::search_tool(),
+        bilibili::tags_tool(),
         {
             "name": "get_health",
             "description": "Get CreatorFlow server health, version, ffmpeg/ffprobe availability, works count, and active WebSocket clients.",
@@ -1896,7 +1913,7 @@ pub fn mcp_tools_catalog() -> Value {
                     },
                     "platforms": {
                         "type": "object",
-                        "description": "Per-platform overrides for bilibili (noWatermark defaults to false), douyin, xiaohongshu (supports enableChapters), channels, kuaishou (max 4 tags)"
+                        "description": format!("Per-platform overrides for bilibili (noWatermark defaults to false), douyin, xiaohongshu (supports enableChapters), channels, kuaishou (max 4 tags). {bilibili_fields}")
                     },
                     "notes": { "type": "string" }
                 }
@@ -1913,7 +1930,7 @@ pub fn mcp_tools_catalog() -> Value {
                     "externalId": { "type": ["string", "null"] },
                     "status": { "type": "string", "enum": ["draft", "ready", "partial", "published"] },
                     "common": { "type": "object" },
-                    "platforms": { "type": "object" },
+                    "platforms": { "type": "object", "description": bilibili_fields },
                     "publishStates": { "type": "object" },
                     "notes": { "type": ["string", "null"] }
                 }
