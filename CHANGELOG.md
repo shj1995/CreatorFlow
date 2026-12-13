@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.2.2] - 2026-12-13
+
 ### 新增
 
 - Chrome 扩展连接本机账号队列后，MCP 可直接查询 B 站话题和推荐标签，无需配置 Cookie 文件或查询开关。侧栏和人工终审队列可在上传期间预填资料，上传后复核标签、话题与创作声明。
@@ -74,7 +76,8 @@
 - Chrome MV3 插件：横 / 竖三种封面（4:3、16:9、3:4）、章节标题与简介、分开的「上传视频」和「一键智能填充」，在非创作平台页面自动隐藏侧边栏。
 - 在 B站、抖音、小红书、微信视频号、快手的真实发布页上完成适配和验证。
 
-[未发布]: https://github.com/shj1995/CreatorFlow/compare/v0.2.1...HEAD
+[未发布]: https://github.com/shj1995/CreatorFlow/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/shj1995/CreatorFlow/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/shj1995/CreatorFlow/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/shj1995/CreatorFlow/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/shj1995/CreatorFlow/releases/tag/v0.1.0

@@ -395,7 +395,7 @@ export class AccountRunnerController {
       if (!settings || socket !== this.ws) return;
       const manifestVersion =
         (typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.()?.version : undefined) ??
-        "0.2.1";
+        "0.2.2";
       socket.send(
         JSON.stringify({
           type,
