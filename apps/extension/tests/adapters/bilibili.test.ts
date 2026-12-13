@@ -536,7 +536,7 @@ describe("bilibiliAdapter", () => {
     expect(writes).not.toHaveBeenCalled();
     expect(report.steps.find(s => s.step === "copyright")?.status).toBe("success");
     expect(live.state.statementOption).toBe("含AI生成内容");
-    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.selfMadeNoReprint).toBe(true);
     expect(live.state.tags).toEqual(work.common.tags);
     expect(live.state.publishClicks).toBe(0);
   });
@@ -613,7 +613,7 @@ describe("bilibiliAdapter", () => {
       expect(live.state.publishClicks).toBe(0);
     });
 
-  it("reserves a topic slot, does not toggle an existing topic and keeps AI separate from rights", async () => {
+  it("reserves a topic slot, does not toggle an existing topic, and adds no-reprint beside AI once", async () => {
     const { live, ctx, work } = uploadForm();
     ctx.options.fillExtra = true;
     work.platforms.bilibili.activityTag = "自然观察";
@@ -634,7 +634,8 @@ describe("bilibiliAdapter", () => {
     expect(select).toHaveBeenCalledTimes(1);
     expect(remove).not.toHaveBeenCalled();
     expect(live.state.statementOption).toBe("含AI生成内容");
-    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.selfMadeNoReprint).toBe(true);
+    expect(again.steps.find(s => s.step === "reprintRights")?.status).toBe("success");
     expect(live.state.publishClicks).toBe(0);
   });
 
@@ -643,13 +644,14 @@ describe("bilibiliAdapter", () => {
     await bilibiliAdapter.fill(ctx);
     work.platforms.bilibili.creationStatement = null;
     ctx.options.fillExtra = true;
-    await bilibiliAdapter.fill(ctx);
+    const kept = await bilibiliAdapter.fill(ctx);
     expect(live.state.statementOption).toBe("含AI生成内容");
-    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.selfMadeNoReprint).toBe(true);
+    expect(kept.steps.find(s => s.step === "reprintRights")?.status).toBe("success");
     work.platforms.bilibili.creationStatement = "none";
     await bilibiliAdapter.fill(ctx);
     expect(live.state.statementOption).toBe("内容无需标注");
-    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(live.state.selfMadeNoReprint).toBe(true);
   });
 
   it.each(["disabled", "readOnly"] as const)("reports unconfirmed tags on a %s input", async prop => {
@@ -663,21 +665,60 @@ describe("bilibiliAdapter", () => {
     expect(report.steps.find(s => s.step === "tags")?.status).toBe("warning");
   });
 
-  it("reports a rights issue when the declaration is set but no independent no-reprint control exists", async () => {
-    const { live, ctx } = uploadForm();
-    ctx.options.fillExtra = true;
-    const report = await bilibiliAdapter.fill(ctx);
-    expect(live.state.statementOption).toBe("含AI生成内容");
-    expect(live.state.selfMadeNoReprint).toBe(false);
-    expect(report.steps.some(s =>
-      ["copyright", "interactions", "reprintRights"].includes(s.step) &&
-      s.status === "warning" && s.message.includes("转载"),
-    )).toBe(true);
-  });
-
-  it("can operate a separate reprint checkbox without altering the AI option", async () => {
+  it.each([false, true])("sets AI and the no-reprint declaration together (allowReprint=%s)", async (allowReprint) => {
     const { live, ctx, work } = uploadForm();
     ctx.options.fillExtra = true;
+    work.platforms.bilibili.allowReprint = allowReprint;
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(!allowReprint);
+    expect(report.steps.find(s => s.step === "copyright")?.status).toBe("success");
+    expect(report.steps.find(s => s.step === "reprintRights")).toMatchObject({
+      status: "success", message: expect.stringContaining(allowReprint ? "允许转载" : "禁止转载"),
+    });
+    expect(live.state.publishClicks).toBe(0);
+  });
+
+  it("keeps an existing no-reprint declaration while selecting AI", async () => {
+    const { live, ctx } = uploadForm();
+    ctx.options.fillExtra = true;
+    document.querySelector<HTMLElement>(".creation-statement-container .auth-content")!.click();
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(true);
+    expect(report.steps.find(s => s.step === "copyright")?.status).toBe("success");
+    expect(report.steps.find(s => s.step === "reprintRights")?.status).toBe("success");
+  });
+
+  it("warns instead of claiming both when the no-reprint click resets the statement", async () => {
+    const { live, ctx } = uploadForm();
+    ctx.options.fillExtra = true;
+    document.querySelector<HTMLElement>(".creation-statement-container .auth-content")!
+      .addEventListener("click", () => {
+        document.querySelector<HTMLElement>(".creation-statement-container .bcc-option")!.click();
+      });
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("内容无需标注");
+    expect(report.steps.find(s => s.step === "copyright")).toMatchObject({
+      status: "warning", message: expect.stringContaining("含AI生成内容"),
+    });
+  });
+
+  it("reports unconfirmed rights when the page has no no-reprint control at all", async () => {
+    const { live, ctx } = uploadForm();
+    ctx.options.fillExtra = true;
+    document.querySelector(".creation-statement-container .auth-content")!.remove();
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(report.steps.find(s => s.step === "reprintRights")).toMatchObject({
+      status: "warning", message: expect.stringContaining("禁止转载"),
+    });
+  });
+
+  it("uses a separate reprint checkbox only when the dropdown has no declaration", async () => {
+    const { live, ctx, work } = uploadForm();
+    ctx.options.fillExtra = true;
+    document.querySelector(".creation-statement-container .auth-content")!.remove();
     document.body.insertAdjacentHTML("beforeend",
       '<label><input type="checkbox" id="independent-rights">未经作者授权 禁止转载</label>');
     const rights = document.querySelector<HTMLInputElement>("#independent-rights")!;
@@ -687,22 +728,49 @@ describe("bilibiliAdapter", () => {
     await bilibiliAdapter.fill(ctx);
     expect(rights.checked).toBe(false);
     expect(live.state.statementOption).toBe("含AI生成内容");
-    expect(live.state.selfMadeNoReprint).toBe(false);
     expect(live.state.publishClicks).toBe(0);
   });
 
-  it.each(["missing", "ignored", "conflict", "absent", "locked"])("reports %s declaration without false success or fallback", async (mode) => {
+  it("never adds no-reprint to a reprinted work and keeps remix separate", async () => {
+    const { live, ctx, work } = uploadForm();
+    ctx.options.fillExtra = true;
+    Object.assign(work.platforms.bilibili, {
+      copyright: "reprint", creationStatement: undefined, allowReprint: false, allowRemix: true,
+    });
+    document.querySelector<HTMLElement>(".creation-statement-container .auth-content")!.click();
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("内容为转载");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(report.steps.find(s => s.step === "reprintRights")?.status).toBe("skipped");
+    expect(live.state.remixEnabled).toBe(true);
+  });
+
+  it.each([
+    [{ allowReprint: false, allowRemix: true }, true, true],
+    [{ allowReprint: true, allowRemix: false }, false, false],
+    [{ allowReprint: false }, true, false],
+    [{ allowReprint: true }, false, true],
+  ])("sets no-reprint and remix independently (%o)", async (config, noReprint, remix) => {
+    const { live, ctx, work } = uploadForm();
+    ctx.options.fillExtra = true;
+    work.platforms.bilibili = { ...work.platforms.bilibili, ...config };
+    await bilibiliAdapter.fill(ctx);
+    expect(live.state.selfMadeNoReprint).toBe(noReprint);
+    expect(live.state.remixEnabled).toBe(remix);
+  });
+
+  it.each(["missing", "ignored", "conflict", "absent"])("reports %s declaration without false success or fallback", async (mode) => {
     const { live, ctx, work } = uploadForm();
     const ai = document.querySelectorAll(".creation-statement-container .bcc-option")[1];
     if (mode === "missing") ai.remove();
     if (mode === "ignored") ai.replaceWith(ai.cloneNode(true));
     if (mode === "conflict") work.platforms.bilibili.copyright = "reprint";
-    if (mode === "locked") document.querySelector<HTMLElement>(".auth-content")!.click();
     if (mode === "absent") document.querySelector(".creation-statement-container")!.remove();
     const report = await bilibiliAdapter.fill(ctx);
     expect(report.steps.find(s => s.step === "copyright")?.status).toBe("warning");
     expect(live.state.statementOption).toBe("内容无需标注");
-    expect(live.state.selfMadeNoReprint).toBe(mode === "locked");
+    // The no-reprint declaration is independent of the AI option, so it still applies when the page has it.
+    expect(live.state.selfMadeNoReprint).toBe(mode === "missing" || mode === "ignored");
     expect(live.state.publishClicks).toBe(0);
   });
 

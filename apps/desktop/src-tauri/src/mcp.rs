@@ -1860,7 +1860,9 @@ pub fn mcp_prompts_catalog() -> Value {
 pub fn mcp_tools_catalog() -> Value {
     let bilibili_fields = "Set bilibili.activityTag to an exact name from bilibili_search_topics. \
         With a topic, include at most 9 ordinary tags in tagsOverride. Set creationStatement to \
-        ai_generated or none, omit to keep the current choice, or clear with null. Review reprint rights separately.";
+        ai_generated or none, omit to keep the current choice, or clear with null. allowReprint=false adds the \
+        self-made 禁止转载 declaration (original works only; it can be combined with any creation statement). \
+        allowRemix controls 允许二创 and falls back to allowReprint when omitted.";
     json!([
         bilibili::search_tool(),
         bilibili::tags_tool(),

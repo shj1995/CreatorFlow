@@ -79,7 +79,10 @@ export interface BilibiliConfig {
   category: string[];
   dynamicText?: string;
   collection?: string;
+  /** `false` adds Bilibili's self-made declaration 「未经作者允许，禁止转载」. Only applies to `copyright: "original"`. */
   allowReprint?: boolean;
+  /** Bilibili 「允许二创」. Falls back to `allowReprint` for works saved before this field existed. */
+  allowRemix?: boolean;
   noWatermark?: boolean;
   openSubtitle?: boolean;
   enableChapters?: boolean;
@@ -805,6 +808,7 @@ export function createDefaultWorkPlatforms(): WorkPlatforms {
       copyright: "original",
       category: ["科技", "软件应用"],
       allowReprint: false,
+      allowRemix: false,
       noWatermark: false,
       openSubtitle: false,
       enableChapters: true,

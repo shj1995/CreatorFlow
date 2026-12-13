@@ -208,6 +208,9 @@ pub struct BilibiliConfig {
     pub collection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_reprint: Option<bool>,
+    /// `None` keeps the legacy behavior of following `allow_reprint`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_remix: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_watermark: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +236,8 @@ impl Default for BilibiliConfig {
             dynamic_text: None,
             collection: None,
             allow_reprint: Some(false),
+            // Stays None so works saved before allowRemix keep following allowReprint.
+            allow_remix: None,
             no_watermark: Some(false),
             open_subtitle: Some(false),
             enable_chapters: Some(true),
@@ -1600,6 +1605,19 @@ mod tests {
         assert_eq!(cleared, legacy);
         let invalid = json!({ "creationStatement": "unknown" });
         assert!(serde_json::from_value::<BilibiliConfig>(invalid).is_err());
+    }
+
+    #[test]
+    fn test_bilibili_allow_remix_stays_absent_for_older_works() {
+        let legacy: BilibiliConfig =
+            serde_json::from_value(json!({ "allowReprint": true })).unwrap();
+        assert_eq!(legacy.allow_remix, None);
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("allowRemix").is_none());
+
+        let explicit: BilibiliConfig =
+            serde_json::from_value(json!({ "allowReprint": true, "allowRemix": false })).unwrap();
+        assert_eq!(serde_json::to_value(explicit).unwrap()["allowRemix"], false);
     }
 
     #[test]

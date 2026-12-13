@@ -774,7 +774,7 @@ function BilibiliFields({
         </div>
       </div>
 
-      {config.copyright === 'reprint' && (
+      {config.copyright === 'reprint' ? (
         <div>
           <label className="cf-label">
             转载来源 <span className="text-red-500">*</span>
@@ -786,6 +786,21 @@ function BilibiliFields({
             placeholder="填写原作者或原始视频 URL"
             className="cf-input"
           />
+        </div>
+      ) : (
+        <div>
+          <label htmlFor="bilibili-reprint-rights" className="cf-label">
+            内容授权声明（仅自制）
+          </label>
+          <select
+            id="bilibili-reprint-rights"
+            value={config.allowReprint ? 'allow' : 'deny'}
+            onChange={(e) => onChange({ allowReprint: e.target.value === 'allow' })}
+            className="cf-select w-full"
+          >
+            <option value="deny">未经作者允许，禁止转载</option>
+            <option value="allow">不添加（允许转载）</option>
+          </select>
         </div>
       )}
 
@@ -929,9 +944,9 @@ function BilibiliFields({
           description="开启后将关闭 B站「添加水印」（默认关闭，保留水印）"
         />
         <Switch
-          checked={config.allowReprint ?? false}
-          onChange={(v) => onChange({ allowReprint: v })}
-          label="允许他人二创/转载"
+          checked={config.allowRemix ?? config.allowReprint ?? false}
+          onChange={(v) => onChange({ allowRemix: v })}
+          label="允许他人二创"
         />
         <Switch
           checked={config.openSubtitle ?? false}

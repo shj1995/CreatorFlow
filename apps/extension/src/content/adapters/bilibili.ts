@@ -476,10 +476,15 @@ function readStatement(doc: Document) {
   )?.value);
 }
 
+type SelfMadeAuth = "applied" | "failed" | "absent";
+
 /**
- * Live Bilibili 2026 `创作声明` dropdown (`.creation-statement-container .bcc-select`):
- * - `copyright === "original"`: keeps non-reprint declaration (switches away from `内容为转载` if needed)
- *   and sets `.auth-content` (`内容为自制：未经作者允许，禁止转载`) according to `allowReprint`.
+ * Live Bilibili 2026 `创作声明` dropdown (`.creation-statement-container .bcc-select`).
+ * Its single-choice list (内容无需标注 / 含AI生成内容 / … / 内容为转载) is separate from
+ * `.auth-content` (`内容为自制：未经作者允许，禁止转载`) below it, so every statement except
+ * 内容为转载 can carry the no-reprint declaration.
+ * - `copyright === "original"`: keeps or selects a non-reprint statement, then sets
+ *   `.auth-content` according to `allowReprint` and verifies both.
  * - `copyright === "reprint"`: unchecks `.auth-content` first (required by Bilibili UI), selects `内容为转载`,
  *   and fills the dynamic `转载来源` input when provided.
  */
@@ -491,21 +496,23 @@ async function fillBilibiliCreationStatement(
   statement?: keyof typeof statementLabels,
 ): Promise<{
   handled: boolean;
-  selfMadeAuthApplied: boolean;
+  selfMadeAuth: SelfMadeAuth;
   result?: { status: "success" | "warning"; message: string; selectorUsed?: string };
 }> {
   const container = queryDeep<HTMLElement>(".creation-statement-container", doc);
   const inputWrap = container?.querySelector<HTMLElement>(".bcc-select-input-wrap");
-  const report = (status: "success" | "warning", message: string) => ({
-    handled: true, selfMadeAuthApplied: false,
-    result: { status, message, selectorUsed: ".creation-statement-container .bcc-select" },
-  });
+  const report = (
+    status: "success" | "warning",
+    message: string,
+    selfMadeAuth: SelfMadeAuth = "absent",
+    selectorUsed = ".creation-statement-container .bcc-select",
+  ) => ({ handled: true, selfMadeAuth, result: { status, message, selectorUsed } });
   if (statement && copyright === "reprint") {
     return report("warning", "转载和创作声明共用一个选项，已保留页面原值，请手动核对来源和声明");
   }
   if (!container || !inputWrap || !isElementVisible(inputWrap)) {
     if (statement) return report("warning", "未找到创作声明下拉框，请手动选择「" + statementLabels[statement] + "」");
-    return { handled: false, selfMadeAuthApplied: false };
+    return { handled: false, selfMadeAuth: "absent" };
   }
 
   const fast = isDomEngineFastMode();
@@ -532,29 +539,13 @@ async function fillBilibiliCreationStatement(
     return opts.find((li) => normalizeText(li.textContent).includes(keyword)) ?? null;
   };
 
-  if (statement) {
-    const label = statementLabels[statement];
-    if (readStatement(doc) === label) return report("success", "已核对创作声明「" + label + "」");
-    await ensureDropdown(true);
-    try {
-      // Never clear an existing no-reprint declaration to expose the AI option.
-      if (isAuthChecked()) return report("warning", "已保留自制禁止转载声明，请手动核对「" + label + "」");
-      const matches = Array.from(container.querySelectorAll<HTMLElement>(".bcc-option"))
-        .filter(item => normalizeText(item.textContent) === label && isElementVisible(item) &&
-          !item.matches(".disabled, .is-disabled, [disabled], [aria-disabled=true]"));
-      if (matches.length !== 1) return report("warning", "无法确定「" + label + "」选项，请手动核对");
-      matches[0].click();
-      await sleep(fast ? 15 : 220);
-    } finally {
-      await ensureDropdown(false);
-    }
-    return readStatement(doc) === label
-      ? report("success", "已核对创作声明「" + label + "」")
-      : report("warning", "页面未确认「" + label + "」，请手动核对");
-  }
-  if (copyright === "original" && readStatement(doc) === statementLabels.ai_generated) {
-    return report("success", "已保留页面上的「含AI生成内容」声明");
-  }
+  const selectedOption = (): string | undefined => {
+    const selected = Array.from(container.querySelectorAll<HTMLElement>(".bcc-option.selected"))
+      .filter((li) => !li.closest(".auth-content"));
+    return selected.length === 1 ? normalizeText(selected[0].textContent) : undefined;
+  };
+  // The input may show the no-reprint declaration instead of the chosen statement.
+  const statementIs = (label: string) => selectedOption() === label || readStatement(doc).includes(label);
 
   if (copyright === "reprint") {
     await ensureDropdown(true);
@@ -569,102 +560,87 @@ async function fillBilibiliCreationStatement(
     const reprintOpt = findOption("内容为转载");
     if (!reprintOpt) {
       await ensureDropdown(false);
-      return {
-        handled: true,
-        selfMadeAuthApplied: false,
-        result: {
-          status: "warning",
-          message: "创作声明下拉中未找到「内容为转载」选项",
-          selectorUsed: ".creation-statement-container .bcc-select",
-        },
-      };
+      return report("warning", "创作声明下拉中未找到「内容为转载」选项");
     }
 
     reprintOpt.click();
     await sleep(fast ? 20 : 280);
     await ensureDropdown(false);
 
-    if (reprintSource) {
-      const srcInput =
-        container.querySelector<HTMLInputElement>('input.input-val:not([readonly])') ??
-        queryDeep<HTMLInputElement>(
-          'input[placeholder*="转载视频请注明来源"], input[placeholder*="转载来源"], input[placeholder*="请注明来源"]',
-          doc,
-        );
-      if (srcInput) {
-        setNativeInputValue(srcInput, reprintSource);
-        return {
-          handled: true,
-          selfMadeAuthApplied: false,
-          result: {
-            status: "success",
-            message: `已选择「内容为转载」并填入转载来源：${reprintSource}`,
-            selectorUsed: ".creation-statement-container .bcc-select + input.input-val",
-          },
-        };
-      }
-      return {
-        handled: true,
-        selfMadeAuthApplied: false,
-        result: {
-          status: "warning",
-          message: `已选择「内容为转载」，但未找到转载来源输入框（请手动填入：${reprintSource}）`,
-          selectorUsed: ".creation-statement-container .bcc-select",
-        },
-      };
+    if (!reprintSource) return report("success", "已选择「内容为转载」（未配置转载来源）");
+    const srcInput =
+      container.querySelector<HTMLInputElement>('input.input-val:not([readonly])') ??
+      queryDeep<HTMLInputElement>(
+        'input[placeholder*="转载视频请注明来源"], input[placeholder*="转载来源"], input[placeholder*="请注明来源"]',
+        doc,
+      );
+    if (!srcInput) {
+      return report("warning", `已选择「内容为转载」，但未找到转载来源输入框（请手动填入：${reprintSource}）`);
     }
-
-    return {
-      handled: true,
-      selfMadeAuthApplied: false,
-      result: {
-        status: "success",
-        message: "已选择「内容为转载」（未配置转载来源）",
-        selectorUsed: ".creation-statement-container .bcc-select",
-      },
-    };
+    setNativeInputValue(srcInput, reprintSource);
+    return report("success", `已选择「内容为转载」并填入转载来源：${reprintSource}`, "absent",
+      ".creation-statement-container .bcc-select + input.input-val");
   }
 
-  // copyright === "original"
+  // copyright === "original": the single-choice statement first, then the separate no-reprint declaration.
+  const label = statement ? statementLabels[statement] : undefined;
+  let statementIssue: string | undefined;
+  let keptAi = false;
   await ensureDropdown(true);
-  const selectedOpt = container.querySelector<HTMLElement>(".bcc-option.selected");
-  const selectedText = normalizeText(selectedOpt?.textContent);
-  if (!selectedOpt || selectedText.includes("内容为转载")) {
-    const noMarkOpt = findOption("内容无需标注");
-    if (noMarkOpt) {
-      noMarkOpt.click();
-      await sleep(fast ? 15 : 220);
+  if (label) {
+    if (!statementIs(label)) {
+      const matches = Array.from(container.querySelectorAll<HTMLElement>(".bcc-option"))
+        .filter(item => normalizeText(item.textContent) === label && isElementVisible(item) &&
+          !item.matches(".disabled, .is-disabled, [disabled], [aria-disabled=true]"));
+      if (matches.length === 1) {
+        matches[0].click();
+        await sleep(fast ? 15 : 220);
+      } else {
+        statementIssue = "无法确定「" + label + "」选项，请手动核对";
+      }
+    }
+  } else {
+    // Unspecified: keep a manual non-reprint choice such as 含AI生成内容.
+    keptAi = statementIs(statementLabels.ai_generated);
+    const current = selectedOption();
+    if (!keptAi && (!current || current.includes("内容为转载"))) {
+      const noMarkOpt = findOption("内容无需标注");
+      if (noMarkOpt) {
+        noMarkOpt.click();
+        await sleep(fast ? 15 : 220);
+      }
     }
   }
 
-  let selfMadeAuthApplied = false;
+  let selfMadeAuth: SelfMadeAuth = "absent";
+  await ensureDropdown(true);
   const authContent = container.querySelector<HTMLElement>(".auth-content");
   if (authContent && allowReprint !== undefined) {
-    await ensureDropdown(true);
     const wantNoReprint = !allowReprint;
     if (isAuthChecked() !== wantNoReprint) {
       authContent.click();
       await sleep(fast ? 15 : 220);
+      await ensureDropdown(true);
     }
-    selfMadeAuthApplied = isAuthChecked() === wantNoReprint;
+    selfMadeAuth = isAuthChecked() === wantNoReprint ? "applied" : "failed";
+  }
+  // Verify after both clicks, in case one choice undid the other.
+  if (!statementIssue && label && !statementIs(label)) {
+    statementIssue = "页面未确认「" + label + "」，请手动核对";
   }
 
   await ensureDropdown(false);
+  if (statementIssue) return report("warning", statementIssue, selfMadeAuth);
   const finalVal = container.querySelector<HTMLInputElement>("input.bcc-select-input-inner")?.value ?? "";
-
-  return {
-    handled: true,
-    selfMadeAuthApplied,
-    result: {
-      status: "success",
-      message: finalVal
+  return report("success", label
+    ? "已核对创作声明「" + label + "」"
+    : keptAi
+      ? "已保留页面上的「含AI生成内容」声明"
+      : finalVal
         ? `已设置创作声明：${finalVal}`
         : allowReprint === false
           ? "已设置「内容为自制：未经作者允许，禁止转载」"
-          : "已设置自制创作声明",
-      selectorUsed: ".creation-statement-container .bcc-select",
-    },
-  };
+          : "已设置自制创作声明", selfMadeAuth);
 }
 
 const liveTitleSelector = 'input[placeholder*="稿件标题"], .video-title input.input-val';
@@ -1247,7 +1223,7 @@ export const bilibiliAdapter: PlatformAdapter = {
     const doc = getRootDocument(ctx);
     const resolved = metadata(ctx, doc);
     const steps: FillStepResult[] = [];
-    let selfMadeAuthHandledInStatement = false;
+    let selfMadeAuth: SelfMadeAuth = "absent";
     const statement = ctx.work.platforms.bilibili.creationStatement ?? undefined;
     let moreSettingsExpanded = false;
 
@@ -1394,7 +1370,7 @@ export const bilibiliAdapter: PlatformAdapter = {
           statement,
         );
         if (statementRes.handled && statementRes.result) {
-          selfMadeAuthHandledInStatement = statementRes.selfMadeAuthApplied;
+          selfMadeAuth = statementRes.selfMadeAuth;
           return statementRes.result;
         }
       }
@@ -1975,10 +1951,15 @@ export const bilibiliAdapter: PlatformAdapter = {
     });
 
     const allowReprint = resolved.extra.allowReprint as boolean | undefined;
-    const separateStatement = () => Boolean(statement) || readStatement(doc) === statementLabels.ai_generated;
+    const allowRemix = (resolved.extra.allowRemix ?? allowReprint) as boolean | undefined;
+    const copyrightType =
+      (resolved.extra.copyright as "original" | "reprint" | undefined) ??
+      (resolved.isOriginal ? "original" : "reprint");
+    const liveStatementUi = () => Boolean(queryDeep(".creation-statement-container", doc));
 
-    // 11. Reprint rights (允许 / 禁止转载). A separate step, so an unconfirmed
-    // choice always stops a fully automatic publish instead of hiding among toggles.
+    // 11. Reprint rights (「未经作者允许，禁止转载」). Only a self-made work can carry it; on the
+    // live page it sits in the 创作声明 dropdown beside any statement. A separate step, so an
+    // unconfirmed choice always stops a fully automatic publish instead of hiding among toggles.
     await executeStep("reprintRights", "设置转载权限", async () => {
       if (!ctx.options.fillExtra) {
         return { status: "skipped", message: "已跳过转载权限设置" };
@@ -1986,38 +1967,48 @@ export const bilibiliAdapter: PlatformAdapter = {
       if (allowReprint === undefined) {
         return { status: "skipped", message: "未配置转载权限" };
       }
-
-      await ensureMoreExpanded();
-      const wanted = allowReprint ? "允许转载" : "禁止转载";
-
-      if (separateStatement() || !ctx.options.fillOriginal) {
-        // Avoid generic text search here: it can match the combined self-made declaration.
-        const controls = queryAllDeep<HTMLLabelElement>("label", doc).filter((label) =>
-          isElementVisible(label) && !label.closest(".creation-statement-container") &&
-          /^(未经作者(授权|允许)[，, ]*)?禁止转载$/.test(normalizeText(label.textContent)));
-        const label = controls.length === 1 ? controls[0] : undefined;
-        const control = label?.control;
-        const ok = label?.matches(".bcc-checkbox")
-          ? await toggleBccCheckbox(label, !allowReprint)
-          : control instanceof HTMLInputElement && control.type === "checkbox" &&
-            !control.disabled && !control.closest(".creation-statement-container") &&
-            toggleControl(control, !allowReprint);
-        return ok
-          ? { status: "success", message: "已设置「" + wanted + "」" }
-          : { status: "warning", message: "页面没有可用的独立转载开关，未能确认「" + wanted + "」，请手动核对转载权限" };
+      if (copyrightType === "reprint") {
+        return { status: "skipped", message: "转载稿件不能添加「禁止转载」声明" };
       }
-      if (selfMadeAuthHandledInStatement) {
+
+      const wanted = allowReprint ? "允许转载" : "禁止转载";
+      if (selfMadeAuth === "applied") {
         return { status: "success", message: "已在创作声明中设置「" + wanted + "」" };
       }
-      const res = await fillToggleSetting({
-        platform: PLATFORM_ID,
-        labelKeywords: ["未经作者授权 禁止转载", "未经作者授权禁止转载", "禁止转载"],
-        desiredState: !allowReprint,
-        doc,
-      });
-      return res.ok
-        ? { status: "success", message: "已设置「" + wanted + "」" }
-        : { status: "warning", message: "未找到禁止转载开关，未能确认「" + wanted + "」，请手动核对转载权限" };
+      if (selfMadeAuth === "failed") {
+        return { status: "warning", message: "创作声明中的「禁止转载」未能设为「" + wanted + "」，请手动核对转载权限" };
+      }
+
+      await ensureMoreExpanded();
+      // Exact labels outside the dropdown only: generic text search can match the combined
+      // self-made declaration inside it.
+      const controls = queryAllDeep<HTMLLabelElement>("label", doc).filter((label) =>
+        isElementVisible(label) && !label.closest(".creation-statement-container") &&
+        /^(未经作者(授权|允许)[，, ]*)?禁止转载$/.test(normalizeText(label.textContent)));
+      const label = controls.length === 1 ? controls[0] : undefined;
+      const control = label?.control;
+      const ok = label?.matches(".bcc-checkbox")
+        ? await toggleBccCheckbox(label, !allowReprint)
+        : control instanceof HTMLInputElement && control.type === "checkbox" &&
+          !control.disabled && !control.closest(".creation-statement-container") &&
+          toggleControl(control, !allowReprint);
+      if (ok) return { status: "success", message: "已设置「" + wanted + "」" };
+      // Legacy page without the 创作声明 dropdown.
+      if (!liveStatementUi()) {
+        const res = await fillToggleSetting({
+          platform: PLATFORM_ID,
+          labelKeywords: ["未经作者授权 禁止转载", "未经作者授权禁止转载", "禁止转载"],
+          desiredState: !allowReprint,
+          doc,
+        });
+        if (res.ok) return { status: "success", message: "已设置「" + wanted + "」" };
+      }
+      return {
+        status: "warning",
+        message: ctx.options.fillOriginal
+          ? "未找到禁止转载开关，未能确认「" + wanted + "」，请手动核对转载权限"
+          : "已跳过创作声明，未能确认「" + wanted + "」，请手动核对转载权限",
+      };
     });
 
     // 12. Interactions & self-made declaration switches (允许二创 / 水印 / 字幕)
@@ -2031,15 +2022,15 @@ export const bilibiliAdapter: PlatformAdapter = {
       const applied: string[] = [];
       const missed: string[] = [];
 
-      if (allowReprint !== undefined) {
+      if (allowRemix !== undefined) {
         // Live Bilibili `允许二创` (`label.bcc-checkbox`) or legacy toggle
         const liveRemixLabel = queryAllDeep<HTMLElement>("label.bcc-checkbox", doc).find(
           (l) => isElementVisible(l) && normalizeText(l.textContent) === "允许二创",
         );
         if (liveRemixLabel) {
-          const ok = await toggleBccCheckbox(liveRemixLabel, allowReprint);
+          const ok = await toggleBccCheckbox(liveRemixLabel, allowRemix);
           if (ok) {
-            applied.push(allowReprint ? "允许二创" : "关闭二创");
+            applied.push(allowRemix ? "允许二创" : "关闭二创");
           } else {
             missed.push("二创设置");
           }
@@ -2047,18 +2038,17 @@ export const bilibiliAdapter: PlatformAdapter = {
           const remixRes = await fillToggleSetting({
             platform: PLATFORM_ID,
             labelKeywords: ["允许二创", "二创"],
-            desiredState: allowReprint,
+            desiredState: allowRemix,
             doc,
           });
           if (remixRes.ok) {
-            applied.push(allowReprint ? "允许二创" : "关闭二创");
+            applied.push(allowRemix ? "允许二创" : "关闭二创");
           }
         }
       }
 
-      // Legacy 自制声明 toggle (only when not already handled via live 创作声明)
-      if (ctx.options.fillOriginal && !separateStatement() &&
-          (resolved.extra.copyright ?? "original") === "original" && !selfMadeAuthHandledInStatement) {
+      // Legacy 自制声明 toggle (the live page keeps it in the 创作声明 dropdown)
+      if (ctx.options.fillOriginal && !liveStatementUi() && copyrightType === "original") {
         const selfDecl = await fillToggleSetting({
           platform: PLATFORM_ID,
           labelKeywords: ["自制声明"],

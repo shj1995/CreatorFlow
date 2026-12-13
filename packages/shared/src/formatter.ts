@@ -289,6 +289,7 @@ export function resolvePlatformPayload(
         dynamicText: cfg.dynamicText?.trim() || undefined,
         collection,
         allowReprint: cfg.allowReprint ?? false,
+        allowRemix: cfg.allowRemix ?? cfg.allowReprint ?? false,
         noWatermark: cfg.noWatermark ?? false,
         openSubtitle: cfg.openSubtitle ?? false,
         enableChapters: cfg.enableChapters ?? common.chapters.length > 0,

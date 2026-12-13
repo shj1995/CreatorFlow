@@ -397,6 +397,7 @@ impl Database {
                         dynamic_text: Some("新片上线！把 Mac mini M4 剪辑 + 五平台自动填充的全流程完整录了一遍，记得点赞收藏防走丢～".to_string()),
                         collection: Some("创作者效率工具箱".to_string()),
                         allow_reprint: Some(false),
+                        allow_remix: Some(false),
                         no_watermark: Some(false),
                         open_subtitle: Some(true),
                         enable_chapters: Some(true),
@@ -547,6 +548,7 @@ impl Database {
                         dynamic_text: Some("发片不再机械复制粘贴！分享我的本地多平台发布工作流～".to_string()),
                         collection: Some("创作者效率工具箱".to_string()),
                         allow_reprint: Some(false),
+                        allow_remix: Some(false),
                         no_watermark: Some(false),
                         open_subtitle: Some(true),
                         enable_chapters: Some(true),
@@ -628,6 +630,7 @@ impl Database {
                         "copyright": "original",
                         "category": ["科技", "数码"],
                         "allowReprint": false,
+                        "allowRemix": false,
                         "noWatermark": false,
                         "openSubtitle": true,
                         "enableChapters": true

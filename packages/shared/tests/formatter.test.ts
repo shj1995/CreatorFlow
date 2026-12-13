@@ -211,6 +211,17 @@ describe("formatter", () => {
     expect(explicitTrue.extra.noWatermark).toBe(true);
   });
 
+  it("keeps bilibili remix separate from no-reprint, following allowReprint only for older works", () => {
+    const work = makeSampleWork();
+    work.platforms.bilibili.allowReprint = false;
+    delete work.platforms.bilibili.allowRemix;
+    expect(resolvePlatformPayload(work, "bilibili").extra).toMatchObject({ allowReprint: false, allowRemix: false });
+    work.platforms.bilibili.allowReprint = true;
+    expect(resolvePlatformPayload(work, "bilibili").extra).toMatchObject({ allowReprint: true, allowRemix: true });
+    work.platforms.bilibili.allowRemix = false;
+    expect(resolvePlatformPayload(work, "bilibili").extra).toMatchObject({ allowReprint: true, allowRemix: false });
+  });
+
   it("populates xiaohongshu chapters when enableChapters !== false and clears when false", () => {
     const work = makeSampleWork();
     // undefined enableChapters defaults to enabled
