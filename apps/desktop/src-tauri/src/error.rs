@@ -19,6 +19,9 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     #[error("Range not satisfiable")]
     RangeNotSatisfiable(u64),
 
@@ -72,6 +75,9 @@ impl IntoResponse for AppError {
                     AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
                     AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
                     AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
+                    AppError::UnsupportedMediaType(_) => {
+                        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE")
+                    }
                     AppError::ServiceUnavailable(_) => {
                         (StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE")
                     }

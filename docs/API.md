@@ -18,7 +18,9 @@ CreatorFlow 桌面端内置了一个轻量级、低内存的 Rust Axum + SQLite 
   Authorization: Bearer <your-api-key>
   ```
   WebSocket 连接可通过查询参数传递：`ws://127.0.0.1:28650/ws?token=<your-api-key>`。
-- CORS 默认放行：`chrome-extension://*`、`http://localhost:*`、`http://127.0.0.1:*`、`tauri://localhost`、`http://tauri.localhost`。
+- CORS 默认放行：`chrome-extension://*`、`http://localhost:*`、`http://127.0.0.1:*`、`tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`。
+- 带 `Origin` 请求头且来源不在上述列表中的请求（包括 `Origin: null`）一律返回 `403 Forbidden`，在鉴权和业务处理之前拒绝，`/ws` 握手同样适用。不带 `Origin` 的命令行、脚本和 MCP 客户端不受影响。
+- `POST /mcp` 必须携带 `Content-Type: application/json`（可带 `charset` 等参数），否则返回 `415 Unsupported Media Type`。
 
 ---
 

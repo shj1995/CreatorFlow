@@ -69,6 +69,34 @@ fn is_allowed_origin(origin: &HeaderValue) -> bool {
         || lower == "https://tauri.localhost"
 }
 
+/// Rejects any request whose `Origin` is not the desktop UI, the Chrome extension
+/// or a local page, before auth or any handler runs.
+///
+/// CORS alone is not enough: a web page can still send a "simple" cross-origin
+/// request (a `text/plain`, form or bodyless POST, or a WebSocket handshake)
+/// without a preflight. CORS only hides the response from the page, and by then
+/// the handler has already run. Browsers attach `Origin` to every such request
+/// (as `null` when the referrer policy hides it), so checking it here covers
+/// every route. Requests without `Origin` (CLI and MCP clients, the stdio bridge,
+/// top-level navigations such as `/pair`) are unaffected.
+async fn origin_guard(req: Request, next: Next) -> Result<Response, AppError> {
+    match req.headers().get(header::ORIGIN) {
+        Some(origin) if !is_allowed_origin(origin) => Err(AppError::Forbidden(
+            "Cross-origin requests from this Origin are not allowed".to_string(),
+        )),
+        _ => Ok(next.run(req).await),
+    }
+}
+
+/// True for `application/json`, with or without parameters such as `charset`.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+}
+
 fn build_cors_layer() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| is_allowed_origin(origin)))
@@ -237,6 +265,9 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
+        // Outside auth so a foreign page is refused even when no API key is set.
+        // CORS stays outermost and answers preflights itself.
+        .layer(middleware::from_fn(origin_guard))
         .layer(build_cors_layer())
         .with_state(state)
 }
@@ -943,6 +974,14 @@ async fn mcp_http_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
+    // Foreign origins are already refused by `origin_guard`. Requiring JSON also
+    // means a browser can never reach this handler without a CORS preflight.
+    if !is_json_content_type(&headers) {
+        return Err(AppError::UnsupportedMediaType(
+            "POST /mcp requires Content-Type: application/json".to_string(),
+        ));
+    }
+
     let db = state.db.clone();
     let settings = tokio::task::spawn_blocking(move || db.get_settings())
         .await
@@ -962,17 +1001,6 @@ async fn mcp_http_handler(
             return Ok((StatusCode::OK, Json(err)).into_response());
         }
     };
-
-    // A simple cross-origin POST can still reach a handler even without CORS read access.
-    if headers.get(header::ORIGIN).is_some_and(|origin| !is_allowed_origin(origin)) {
-        let calls = payload.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&payload));
-        if calls.iter().any(|call| {
-            call["method"] == "tools/call"
-                && call["params"]["name"].as_str().is_some_and(|name| name.starts_with("bilibili_"))
-        }) {
-            return Err(AppError::Forbidden("Untrusted browser query origin".to_string()));
-        }
-    }
 
     let is_initialize = payload
         .get("method")
