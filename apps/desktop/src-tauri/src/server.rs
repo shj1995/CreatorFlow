@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
@@ -85,6 +86,63 @@ async fn origin_guard(req: Request, next: Next) -> Result<Response, AppError> {
             "Cross-origin requests from this Origin are not allowed".to_string(),
         )),
         _ => Ok(next.run(req).await),
+    }
+}
+
+/// True when `host` (a `Host` header value or a URI authority, with or without a
+/// port) names this machine without a DNS lookup: `localhost` or an IP literal
+/// (`127.0.0.1`, `[::1]`, or the LAN address when bound to `0.0.0.0`).
+fn is_allowed_host(host: &str) -> bool {
+    fn is_port(s: &str) -> bool {
+        (1..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = after.is_empty() || after.strip_prefix(':').is_some_and(is_port);
+        return port_ok && ip.parse::<Ipv6Addr>().is_ok();
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if is_port(port) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<Ipv4Addr>().is_ok()
+}
+
+/// Rejects any request that addresses the server by a name other than
+/// `localhost`, so a DNS-rebinding page cannot read or drive it.
+///
+/// A page on `evil.example` can point its DNS at 127.0.0.1. Its requests to
+/// `http://evil.example:28650/...` are then same-origin: GETs carry no `Origin`
+/// and pass `origin_guard`, yet they still name `evil.example` in `Host`. A
+/// browser always sends `Host`, and a page cannot set it.
+///
+/// Every IP literal is allowed, not only loopback: rebinding needs a name the
+/// attacker's DNS answers, while a page whose URL holds an IP literal is this
+/// server's own origin. That keeps a `CREATORFLOW_HOST` bind address (always an
+/// IP, since it is parsed as a socket address) and, with `0.0.0.0`, the LAN
+/// address working. A request with no `Host` at all (HTTP/1.0, in-process test
+/// clients) cannot come from a browser and is let through. An absolute-form
+/// request target is checked as well, since it overrides `Host`.
+async fn host_guard(req: Request, next: Next) -> Result<Response, AppError> {
+    let header_ok = req
+        .headers()
+        .get_all(header::HOST)
+        .iter()
+        .all(|v| v.to_str().is_ok_and(|s| is_allowed_host(s.trim())));
+    let authority_ok = req
+        .uri()
+        .authority()
+        .is_none_or(|a| is_allowed_host(a.as_str()));
+    if header_ok && authority_ok {
+        Ok(next.run(req).await)
+    } else {
+        Err(AppError::Forbidden(
+            "Requests must address the server as localhost or by IP address".to_string(),
+        ))
     }
 }
 
@@ -268,6 +326,8 @@ pub fn build_router(state: AppState) -> Router {
         // Outside auth so a foreign page is refused even when no API key is set.
         // CORS stays outermost and answers preflights itself.
         .layer(middleware::from_fn(origin_guard))
+        // DNS rebinding: a same-origin page under a foreign name sends no Origin.
+        .layer(middleware::from_fn(host_guard))
         .layer(build_cors_layer())
         .with_state(state)
 }

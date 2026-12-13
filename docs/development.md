@@ -85,11 +85,11 @@ pnpm build:ext
 | 变量 | 作用 | 默认值 |
 | :--- | :--- | :--- |
 | `CREATORFLOW_PORT` | 本地服务监听端口；设置后会覆盖设置中心里的端口 | `28650` |
-| `CREATORFLOW_HOST` | 本地服务监听地址。改成 `0.0.0.0` 会让局域网可访问，请同时设置 API Key | `127.0.0.1` |
+| `CREATORFLOW_HOST` | 本地服务监听地址。改成 `0.0.0.0` 会让局域网可访问，请同时设置 API Key。只能用 `localhost` 或 IP 地址访问，其他域名会被拒绝（防 DNS 重绑定） | `127.0.0.1` |
 | `CREATORFLOW_DB_PATH` | SQLite 数据库路径 | macOS `~/Library/Application Support/CreatorFlow/creatorflow.db`，Windows `%APPDATA%\CreatorFlow\creatorflow.db` |
 | `CREATORFLOW_MEDIA_DIR` | 托管媒体库根目录 | macOS `~/Movies/CreatorFlow`，Windows `%USERPROFILE%\Videos\CreatorFlow` |
 | `CREATORFLOW_NO_SEED` | 设为 `1` 时，首次启动不写入中文演示作品 | 未设置 |
-| `CREATORFLOW_API_URL` | `creatorflow-mcp` 转发请求的目标地址 | `http://127.0.0.1:<端口>` |
+| `CREATORFLOW_API_URL` | `creatorflow-mcp` 转发请求的目标地址，主机须为 `localhost` 或 IP 地址 | `http://127.0.0.1:<端口>` |
 | `CREATORFLOW_API_KEY` | 服务端启用了 API Key 时，`creatorflow-mcp` 用它鉴权 | 从本地数据库读取 |
 | `CREATORFLOW_MCP_FORCE_HTTP` | 设为 `1` 时，即使指定了 `CREATORFLOW_DB_PATH`，`creatorflow-mcp` 也转发到本地 HTTP 服务，而不是直接读写该数据库 | 未设置 |
 | `CREATORFLOW_EXTENSION_DIST` | 插件构建目录，账号配对页会显示这个路径，供在专属 Chrome 里加载插件 | 自动查找 `apps/extension/dist` |
