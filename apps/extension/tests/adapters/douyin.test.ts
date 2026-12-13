@@ -85,7 +85,10 @@ describe("douyinAdapter", () => {
     expect(report.steps.find((s) => s.step === "title")?.status).toBe("warning");
     expect(domState.getEditorText()).toContain(work.common.description);
     expect(domState.selectedTopics.length).toBe(5);
-    expect(report.steps.find((s) => s.step === "original")?.status).toBe("warning");
+    // 抖音网页发布页没有原创声明开关：找不到时记为跳过，而不是每次都报警告
+    const originalStep = report.steps.find((s) => s.step === "original");
+    expect(originalStep?.status).toBe("skipped");
+    expect(originalStep?.message).toContain("没有「声明原创」开关");
     expect(domState.publishClicks).toBe(0);
   });
 
@@ -1451,5 +1454,114 @@ describe("douyinAdapter", () => {
     expect(horizUploaded).toBe("lesson-4x3.jpg");
     expect(vertUploaded).toBe("lesson-3x4.png");
     expect(step1GotPortrait).toBe(false);
+  });
+
+  /**
+   * Live-like dual-cover wizard: one shared upload area, `设置竖封面` disabled while step 1 is
+   * processing, and the page cards showing whatever the modal applied on 完成.
+   * `ignoreFirstHorizontal`: the first time, Douyin drops the step-1 upload and keeps its
+   * auto-picked frame of the 16:9 video on the 横封面 card.
+   */
+  const mountDouyinCoverWizard = (opts: { processingMs: number; ignoreFirstHorizontal?: boolean }) => {
+    const state = { horizUploads: [] as string[], vertUploads: [] as string[], opens: 0 };
+    document.body.innerHTML = `
+      <div class="content-upload-new">
+        <div class="coverControl-CjlzqC"><div class="cover-Jg3T4p"><img class="h-img" src="https://p3.douyinpic.com/auto-frame-16x9.jpeg" /></div><div class="cover-tip-YkBvmu">横封面4:3</div></div>
+        <div class="coverControl-CjlzqC"><div class="cover-Jg3T4p"><img class="v-img" src="https://p3.douyinpic.com/auto-frame-3x4.jpeg" /></div><div class="cover-tip-YkBvmu">竖封面3:4</div></div>
+      </div>
+      <button type="button" id="dy-pub">发布</button>
+    `;
+    const openWizard = () => {
+      state.opens += 1;
+      const dropHorizontal = Boolean(opts.ignoreFirstHorizontal) && state.opens === 1;
+      let step: "horiz" | "vert" = "horiz";
+      let pendingH = "";
+      let pendingV = "";
+      const modal = document.createElement("div");
+      modal.className = "dy-creator-content-modal";
+      modal.innerHTML = `
+        <div class="dy-creator-content-modal-body">
+          <div class="selectArea-BCIYQD"><div class="semi-upload">点击上传文件<input class="semi-upload-hidden-input" type="file" accept="image/png,image/jpeg" /></div></div>
+          <div class="buttons-BoCvr4">
+            <button type="button" class="semi-button finish-btn">完成</button>
+            <button type="button" class="semi-button next-btn">设置竖封面</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+      const input = modal.querySelector<HTMLInputElement>("input")!;
+      const nextBtn = modal.querySelector<HTMLButtonElement>(".next-btn")!;
+      input.addEventListener("change", () => {
+        const name = input.files?.[0]?.name ?? "";
+        if (step === "horiz") {
+          state.horizUploads.push(name);
+          if (!dropHorizontal) pendingH = name;
+          nextBtn.disabled = true;
+          setTimeout(() => {
+            nextBtn.disabled = false;
+          }, opts.processingMs);
+        } else {
+          state.vertUploads.push(name);
+          pendingV = name;
+        }
+      });
+      nextBtn.addEventListener("click", () => {
+        step = "vert";
+        nextBtn.remove();
+      });
+      modal.querySelector<HTMLButtonElement>(".finish-btn")!.addEventListener("click", () => {
+        if (pendingH) document.querySelector<HTMLImageElement>(".h-img")!.src = `blob:https://creator.douyin.com/${pendingH}`;
+        if (pendingV) document.querySelector<HTMLImageElement>(".v-img")!.src = `blob:https://creator.douyin.com/${pendingV}`;
+        modal.remove();
+      });
+    };
+    document
+      .querySelectorAll<HTMLElement>(".coverControl-CjlzqC .cover-Jg3T4p")
+      .forEach((c) => c.addEventListener("click", openWizard));
+    return state;
+  };
+
+  const fillDouyinCoversOnly = () =>
+    douyinAdapter.fill({
+      work: createTestWork(),
+      options: createFullFillOptions({
+        uploadCover: true,
+        fillTitle: false,
+        fillDescription: false,
+        fillTags: false,
+        fillOriginal: false,
+        fillChapters: false,
+        fillExtra: false,
+        fillSchedule: false,
+      }),
+      fourByThreeCoverAsset: createDummyImageAsset("lesson-4x3.jpg"),
+      landscapeCoverAsset: createDummyImageAsset("lesson-16x9.jpg"),
+      portraitCoverAsset: createDummyImageAsset("lesson-3x4.png"),
+      doc: document,
+    });
+
+  it("waits for 设置竖封面 to become enabled before switching steps, so the 3:4 file never lands in the 横封面 slot", async () => {
+    const state = mountDouyinCoverWizard({ processingMs: 60 });
+
+    const report = await fillDouyinCoversOnly();
+
+    expect(report.steps.find((s) => s.step === "cover")?.status).toBe("success");
+    expect(state.horizUploads).toEqual(["lesson-4x3.jpg"]);
+    expect(state.vertUploads).toEqual(["lesson-3x4.png"]);
+    expect(document.querySelector<HTMLImageElement>(".h-img")!.src).toContain("lesson-4x3.jpg");
+  });
+
+  it("redoes the covers once when the 横封面4:3 card still shows Douyin's auto-picked video frame after 完成", async () => {
+    const state = mountDouyinCoverWizard({ processingMs: 5, ignoreFirstHorizontal: true });
+
+    const report = await fillDouyinCoversOnly();
+
+    const cover = report.steps.find((s) => s.step === "cover");
+    expect(cover?.status).toBe("success");
+    expect(cover?.message).toContain("横封面首次未生效，已自动重传");
+    expect(state.opens).toBe(2);
+    expect(state.horizUploads).toEqual(["lesson-4x3.jpg", "lesson-4x3.jpg"]);
+    expect(document.querySelector<HTMLImageElement>(".h-img")!.src).toContain("lesson-4x3.jpg");
+    expect(document.querySelector<HTMLImageElement>(".v-img")!.src).toContain("lesson-3x4.png");
   });
 });

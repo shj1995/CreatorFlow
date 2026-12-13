@@ -39,7 +39,9 @@ import {
   fillVisibilitySetting,
   findControl,
   getRootDocument,
+  measureImageDifference,
   probeImageOrientation,
+  probeImageSize,
   readPreviewImageSrc,
   RICH_EDITOR_SELECTOR,
   TEXT_INPUT_SELECTOR,
@@ -227,10 +229,22 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
     });
   };
 
+  /** Spinner / upload-progress shown around the cover upload area while Douyin processes it. */
+  const isUploadAreaBusy = (scope: HTMLElement): boolean =>
+    queryAllDeep<HTMLElement>(
+      '.semi-spin-spinning, [class*="uploading"], [class*="loading-"], [class*="-loading"]',
+      scope,
+    ).some((el) => isElementVisible(el));
+
+  /**
+   * `slow` is used for the redo after a failed check: the first attempt most likely moved on
+   * before Douyin had applied the image.
+   */
   const waitAndInject = async (
     modalBody: HTMLElement,
     asset: BinaryAssetPayload,
     avoid?: HTMLInputElement | null,
+    slow = false,
   ): Promise<HTMLInputElement | null> => {
     const deadline = Date.now() + (fast ? 150 : 1500);
     let input = findCoverFileInput(modalBody, avoid);
@@ -239,11 +253,37 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
       input = findCoverFileInput(modalBody, avoid);
     }
     if (!input) return null;
+    const scope =
+      input.closest<HTMLElement>('[class*="selectArea-"]')?.parentElement ?? modalBody;
+    // A loader that is already showing before the upload is unrelated to it: don't wait on it.
+    const busyBefore = isUploadAreaBusy(scope);
     const ok = injectFileToInput(input, asset.bytes, asset.fileName, asset.mimeType);
     if (!ok) return null;
-    // Give Fabric.js cover canvas time to decode & render image before switching steps or clicking 完成
-    await sleep(fast ? 30 : 1200);
+    // Give Fabric.js cover canvas time to decode & render image before switching steps or
+    // clicking 完成, then keep waiting while the upload area still shows a spinner: moving on
+    // mid-upload makes Douyin keep the auto-picked video frame for this cover.
+    await sleep(fast ? 30 : slow ? 2500 : 1200);
+    if (!busyBefore) {
+      const busyDeadline = Date.now() + (fast ? 50 : 6000);
+      while (isUploadAreaBusy(scope) && Date.now() < busyDeadline) {
+        await sleep(fast ? 10 : 150);
+      }
+    }
     return input;
+  };
+
+  /** Waits until the wizard's `设置竖封面` control is clickable (it stays disabled while step 1 uploads). */
+  const waitForNextStepEnabled = async (
+    modalBody: HTMLElement,
+    fallback: HTMLElement,
+  ): Promise<HTMLElement> => {
+    const deadline = Date.now() + (fast ? 100 : 8000);
+    for (;;) {
+      const current =
+        findModalButton(modalBody, "设置竖封面") ?? findModalStep(modalBody, "设置竖封面") ?? fallback;
+      if (!isBtnDisabled(current) || Date.now() >= deadline) return current;
+      await sleep(fast ? 10 : 150);
+    }
   };
 
   /**
@@ -330,60 +370,101 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
     return false;
   };
 
+  /**
+   * Checks what the 横封面4:3 card shows after the modal closed (only when a real 4:3 cover was
+   * uploaded; a 16:9 fallback is expected to look different):
+   * - pixels readable: "ok" when they match the uploaded 4:3 image, else "bad"
+   * - pixels not readable: "bad" when the card still shows the pre-upload image or a 16:9-ish /
+   *   portrait picture (Douyin kept its auto-picked frame of the 16:9 video), "ok" for ~4:3
+   * - "unknown": no preview / cannot decode (never triggers a retry)
+   */
+  const verifyHorizontalCard = async (
+    initialSrc: string,
+  ): Promise<"ok" | "bad" | "unknown"> => {
+    const expected = ctx.fourByThreeCoverAsset;
+    if (!expected) return "unknown";
+    const hCard = findCard("horiz");
+    const vCard = findCard("vert");
+    if (!hCard || hCard === vCard) return "unknown";
+    const hSrc = readPreviewImageSrc(hCard);
+    if (!hSrc) return "unknown";
+    const timeout = fast ? 20 : 4000;
+    const diff = await measureImageDifference(hSrc, expected, doc, timeout);
+    if (diff !== null) return diff <= 20 ? "ok" : "bad";
+    if (initialSrc && hSrc === initialSrc) return "bad";
+    const size = await probeImageSize(hSrc, doc, timeout);
+    if (!size) return "unknown";
+    const ratio = size.width / size.height;
+    return ratio > 1.55 || ratio < 1.15 ? "bad" : "ok";
+  };
+
   const wantBoth = Boolean(horizAsset && portraitAsset);
   const startWithHoriz = wantBoth || Boolean(horizAsset && !portraitAsset);
 
+  /** Uploads every configured cover through `modalBody` (and the vertical card in edit mode). */
+  const uploadThroughModal = async (
+    modalBody: HTMLElement,
+    slow: boolean,
+  ): Promise<{ labels: string[]; closed: boolean }> => {
+    const labels: string[] = [];
+    let closed = true;
+
+    if (wantBoth && horizAsset && portraitAsset) {
+      // Step 1: 横封面 (4:3 preferred, 16:9 fallback)
+      const okH = await waitAndInject(modalBody, horizAsset, undefined, slow);
+      if (okH) labels.push(`${horizLabel}(${horizAsset.fileName})`);
+
+      // Check if we're in Fresh 2-step wizard mode (`设置竖封面` button/tab exists) OR Edit single-cover mode!
+      const nextStepBtn =
+        findModalButton(modalBody, "设置竖封面") ?? findModalStep(modalBody, "设置竖封面");
+
+      if (nextStepBtn) {
+        // Mode A: 2-step wizard in the same modal. `设置竖封面` stays disabled while step 1 is
+        // still processing; a click then is ignored and the 3:4 file would land in step 1.
+        (await waitForNextStepEnabled(modalBody, nextStepBtn)).click();
+        await waitForVerticalStep(modalBody, okH);
+        const okV = await waitAndInject(modalBody, portraitAsset, okH, slow);
+        if (okV) labels.push(`竖封面3:4(${portraitAsset.fileName})`);
+        closed = await clickFinishAndWaitClose(modalBody);
+      } else {
+        // Mode B: Edit mode (`编辑封面`) — single-cover modal! Save & close horizontal first, then open vertical card!
+        const closedH = await clickFinishAndWaitClose(modalBody);
+        if (!closedH) {
+          closed = false;
+        } else {
+          await sleep(fast ? 25 : 400);
+          const vertModal = await openCoverModal("vert");
+          if (vertModal) {
+            const okV = await waitAndInject(vertModal, portraitAsset, undefined, slow);
+            if (okV) labels.push(`竖封面3:4(${portraitAsset.fileName})`);
+            closed = await clickFinishAndWaitClose(vertModal);
+          } else {
+            closed = false;
+          }
+        }
+      }
+    } else {
+      const asset = (startWithHoriz ? horizAsset : portraitAsset) ?? singleFallback!;
+      const ok = await waitAndInject(modalBody, asset, undefined, slow);
+      if (ok) {
+        labels.push(`${startWithHoriz ? horizLabel : "竖封面3:4"}(${asset.fileName})`);
+      }
+      if (labels.length > 0) {
+        closed = await clickFinishAndWaitClose(modalBody);
+      }
+    }
+    return { labels, closed };
+  };
+
+  const initialHorizSrc = readPreviewImageSrc(findCard("horiz"));
   const modalBody = await openCoverModal(startWithHoriz ? "horiz" : "vert");
   if (!modalBody) {
     return null;
   }
 
-  const uploadedLabels: string[] = [];
-  let allClosed = true;
-
-  if (wantBoth && horizAsset && portraitAsset) {
-    // Step 1: 横封面 (4:3 preferred, 16:9 fallback)
-    const okH = await waitAndInject(modalBody, horizAsset);
-    if (okH) uploadedLabels.push(`${horizLabel}(${horizAsset.fileName})`);
-
-    // Check if we're in Fresh 2-step wizard mode (`设置竖封面` button/tab exists) OR Edit single-cover mode!
-    const nextStepBtn =
-      findModalButton(modalBody, "设置竖封面") ?? findModalStep(modalBody, "设置竖封面");
-
-    if (nextStepBtn) {
-      // Mode A: 2-step wizard in the same modal
-      nextStepBtn.click();
-      await waitForVerticalStep(modalBody, okH);
-      const okV = await waitAndInject(modalBody, portraitAsset, okH);
-      if (okV) uploadedLabels.push(`竖封面3:4(${portraitAsset.fileName})`);
-      allClosed = await clickFinishAndWaitClose(modalBody);
-    } else {
-      // Mode B: Edit mode (`编辑封面`) — single-cover modal! Save & close horizontal first, then open vertical card!
-      const closedH = await clickFinishAndWaitClose(modalBody);
-      if (!closedH) {
-        allClosed = false;
-      } else {
-        await sleep(fast ? 25 : 400);
-        const vertModal = await openCoverModal("vert");
-        if (vertModal) {
-          const okV = await waitAndInject(vertModal, portraitAsset);
-          if (okV) uploadedLabels.push(`竖封面3:4(${portraitAsset.fileName})`);
-          allClosed = await clickFinishAndWaitClose(vertModal);
-        } else {
-          allClosed = false;
-        }
-      }
-    }
-  } else {
-    const asset = (startWithHoriz ? horizAsset : portraitAsset) ?? singleFallback!;
-    const ok = await waitAndInject(modalBody, asset);
-    if (ok) {
-      uploadedLabels.push(`${startWithHoriz ? horizLabel : "竖封面3:4"}(${asset.fileName})`);
-    }
-    if (uploadedLabels.length > 0) {
-      allClosed = await clickFinishAndWaitClose(modalBody);
-    }
-  }
+  const firstRun = await uploadThroughModal(modalBody, false);
+  const uploadedLabels = firstRun.labels;
+  let allClosed = firstRun.closed;
 
   if (uploadedLabels.length === 0) {
     return {
@@ -394,6 +475,32 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
   }
 
   const missingVert = wantBoth && !uploadedLabels.some((l) => l.startsWith("竖封面"));
+
+  // Verify the 横封面4:3 card really shows the uploaded 4:3 image. When Douyin did not take the
+  // step-1 upload it keeps its auto-picked frame of the (16:9) video there, which looks like the
+  // 16:9 cover squeezed into 4:3. Redo the whole modal once, slower; the 竖封面 check below then
+  // covers the vertical cover again.
+  let horizNote = "";
+  const horizUploaded = uploadedLabels.some((l) => l.startsWith("横封面"));
+  if (ctx.fourByThreeCoverAsset && horizUploaded && allClosed) {
+    await sleep(fast ? 10 : 800);
+    let verdict = await verifyHorizontalCard(initialHorizSrc);
+    if (verdict === "bad") {
+      const retryModal = await openCoverModal("horiz");
+      if (retryModal) {
+        const retry = await uploadThroughModal(retryModal, true);
+        allClosed = retry.closed;
+        if (retry.closed) {
+          await sleep(fast ? 10 : 800);
+          verdict = await verifyHorizontalCard(initialHorizSrc);
+        }
+      }
+      horizNote =
+        verdict === "bad"
+          ? "；⚠️ 横封面4:3 卡片显示的仍不是上传的 4:3 封面（多半是视频截帧），请手动点「横封面」重新上传"
+          : "（横封面首次未生效，已自动重传）";
+    }
+  }
 
   // Verify the 竖封面3:4 card really shows the portrait image (not the landscape cover squeezed
   // into 3:4). If it doesn't, redo ONLY the vertical cover once through its own card.
@@ -409,10 +516,10 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
           findModalButton(vertModal, "设置竖封面") ?? findModalStep(vertModal, "设置竖封面");
         if (stepBtn) {
           avoid = findCoverFileInput(vertModal);
-          stepBtn.click();
+          (await waitForNextStepEnabled(vertModal, stepBtn)).click();
           await waitForVerticalStep(vertModal, avoid);
         }
-        const okV = await waitAndInject(vertModal, portraitAsset, avoid);
+        const okV = await waitAndInject(vertModal, portraitAsset, avoid, true);
         const closedV = okV ? await clickFinishAndWaitClose(vertModal) : false;
         if (closedV) {
           await sleep(fast ? 10 : 800);
@@ -426,12 +533,13 @@ async function fillDouyinCoverModal(ctx: FillContext, doc: Document): Promise<St
     }
   }
 
+  const horizStillBad = horizNote.startsWith("；⚠️");
   const vertStillBad = vertNote.startsWith("；⚠️");
   return {
-    status: allClosed && !missingVert && !vertStillBad ? "success" : "warning",
+    status: allClosed && !missingVert && !vertStillBad && !horizStillBad ? "success" : "warning",
     message:
       allClosed && !missingVert
-        ? `已上传并确认抖音封面：${uploadedLabels.join(" + ")}${vertNote}`
+        ? `已上传并确认抖音封面：${uploadedLabels.join(" + ")}${horizNote}${vertNote}`
         : `已注入抖音封面（${uploadedLabels.join(" + ")}），${missingVert ? "竖封面未完成，请手动补充" : "弹窗尚未自动关闭，请点击「完成」确认"}`,
     selectorUsed: ".dy-creator-content-modal-body",
   };
@@ -2007,6 +2115,12 @@ export const douyinAdapter: PlatformAdapter = {
           '[class*="original"] input[type="checkbox"]',
         ],
         platformLabel: "声明原创",
+        // 抖音网页版发布页目前没有原创声明开关：找不到时记为跳过，不再每次报警告。
+        // 页面上若出现开关/「去声明」入口，上面的查找仍会照常处理。
+        whenMissing: {
+          status: "skipped",
+          message: "抖音网页发布页没有「声明原创」开关，已跳过",
+        },
       }),
     );
 

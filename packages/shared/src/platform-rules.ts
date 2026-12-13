@@ -196,7 +196,7 @@ export const PLATFORM_RULES: Record<PlatformId, PlatformRule> = {
       supportsPortraitCover: true,
       supportsDualCover: true,
       supportsChapters: true,
-      supportsOriginalFlag: true,
+      supportsOriginalFlag: false, // 抖音网页发布页没有「声明原创」开关
       supportsOriginalCategory: false,
       supportsCollection: true,
       supportsLocation: true,

@@ -269,25 +269,30 @@ export async function probeImageOrientation(
   doc: Document,
   timeoutMs: number,
 ): Promise<ImageOrientation | null> {
-  if (!src) return null;
-  const classify = (w: number, h: number): ImageOrientation | null => {
-    if (!(w > 0 && h > 0)) return null;
-    if (h / w > 1.1) return "portrait";
-    if (w / h > 1.1) return "landscape";
-    return "square";
-  };
+  const size = await probeImageSize(src, doc, timeoutMs);
+  if (!size) return null;
+  const { width: w, height: h } = size;
+  if (h / w > 1.1) return "portrait";
+  if (w / h > 1.1) return "landscape";
+  return "square";
+}
 
-  const existing = Array.from(doc.querySelectorAll<HTMLImageElement>("img")).find(
-    (i) => i.getAttribute("src") === src && i.complete && i.naturalWidth > 0,
-  );
-  if (existing) return classify(existing.naturalWidth, existing.naturalHeight);
-
+/**
+ * Loads `src` into a detached image, resolving with the decoded element or null on error /
+ * timeout. `crossOrigin` requests CORS so the pixels can be read back from a canvas.
+ */
+function loadImage(
+  src: string,
+  doc: Document,
+  timeoutMs: number,
+  crossOrigin?: "anonymous",
+): Promise<HTMLImageElement | null> {
   const ImageCtor = (doc.defaultView as (Window & typeof globalThis) | null)?.Image;
-  if (!ImageCtor) return null;
-  return new Promise<ImageOrientation | null>((resolve) => {
+  if (!src || !ImageCtor) return Promise.resolve(null);
+  return new Promise<HTMLImageElement | null>((resolve) => {
     const probe = new ImageCtor();
     let done = false;
-    const finish = (val: ImageOrientation | null) => {
+    const finish = (val: HTMLImageElement | null) => {
       if (done) return;
       done = true;
       resolve(val);
@@ -295,14 +300,87 @@ export async function probeImageOrientation(
     const timer = setTimeout(() => finish(null), Math.max(0, timeoutMs));
     probe.onload = () => {
       clearTimeout(timer);
-      finish(classify(probe.naturalWidth, probe.naturalHeight));
+      finish(probe.naturalWidth > 0 && probe.naturalHeight > 0 ? probe : null);
     };
     probe.onerror = () => {
       clearTimeout(timer);
       finish(null);
     };
+    if (crossOrigin && !/^(blob|data):/i.test(src)) probe.crossOrigin = crossOrigin;
     probe.src = src;
   });
+}
+
+/**
+ * Decodes `src` and returns its natural size, or null when it cannot be decoded within
+ * `timeoutMs` (jsdom, network error, revoked blob URL). Natural size is readable even for
+ * cross-origin images, so this works on platform CDN thumbnails.
+ */
+export async function probeImageSize(
+  src: string,
+  doc: Document,
+  timeoutMs: number,
+): Promise<{ width: number; height: number } | null> {
+  if (!src) return null;
+  const existing = Array.from(doc.querySelectorAll<HTMLImageElement>("img")).find(
+    (i) => i.getAttribute("src") === src && i.complete && i.naturalWidth > 0,
+  );
+  if (existing) return { width: existing.naturalWidth, height: existing.naturalHeight };
+  const img = await loadImage(src, doc, timeoutMs);
+  return img ? { width: img.naturalWidth, height: img.naturalHeight } : null;
+}
+
+/**
+ * Mean absolute grayscale difference (0–255) between the image at `src` and `asset`, both
+ * scaled to 32×24. Same picture re-encoded / resized by a platform stays in single digits; a
+ * different picture is typically far above 20. Returns null when either image cannot be
+ * decoded or its pixels cannot be read (cross-origin CDN without CORS).
+ */
+export async function measureImageDifference(
+  src: string,
+  asset: BinaryAssetPayload,
+  doc: Document,
+  timeoutMs: number,
+): Promise<number | null> {
+  const win = doc.defaultView as (Window & typeof globalThis) | null;
+  if (!src || !win?.URL?.createObjectURL) return null;
+  const safeBytes = new Uint8Array(asset.bytes.byteLength);
+  safeBytes.set(asset.bytes);
+  const assetUrl = win.URL.createObjectURL(
+    new win.Blob([safeBytes], { type: asset.mimeType || "image/jpeg" }),
+  );
+  try {
+    const [shown, expected] = await Promise.all([
+      loadImage(src, doc, timeoutMs, "anonymous"),
+      loadImage(assetUrl, doc, timeoutMs),
+    ]);
+    if (!shown || !expected) return null;
+    const W = 32;
+    const H = 24;
+    const canvas = doc.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    const g = canvas.getContext("2d", { willReadFrequently: true });
+    if (!g) return null;
+    const gray = (img: HTMLImageElement): number[] => {
+      g.clearRect(0, 0, W, H);
+      g.drawImage(img, 0, 0, W, H);
+      const d = g.getImageData(0, 0, W, H).data;
+      const out: number[] = [];
+      for (let i = 0; i < d.length; i += 4) out.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+      return out;
+    };
+    const a = gray(shown);
+    const b = gray(expected);
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+    return sum / a.length;
+  } catch {
+    // SecurityError: tainted canvas
+    return null;
+  } finally {
+    win.URL.revokeObjectURL(assetUrl);
+  }
 }
 
 function findNewlyOpenedModal(doc: Document, before: Set<HTMLElement>): HTMLElement | null {
@@ -1019,6 +1097,12 @@ export interface OriginalDeclarationOptions {
   alreadyDeclaredTexts?: string[];
   originalCategory?: string;
   platformLabel?: string;
+  /**
+   * What to report when neither a toggle nor a 「去声明」 entry exists on the page.
+   * Defaults to a warning; platforms whose web publish page has no original
+   * declaration at all (e.g. Douyin) pass a skip so every fill isn't flagged.
+   */
+  whenMissing?: { status: "warning" | "skipped"; message: string };
 }
 
 const ORIGINAL_MODAL_SELECTORS = [
@@ -1776,6 +1860,9 @@ export async function fillOriginalDeclaration(
     };
   }
 
+  if (opts.whenMissing) {
+    return { status: opts.whenMissing.status, message: opts.whenMissing.message };
+  }
   return {
     status: "warning",
     message: `未找到「${platformLabel}」开关或「去声明」入口（可在设置中配置 ${platform}.original 自定义选择器）`,
