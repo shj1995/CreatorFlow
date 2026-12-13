@@ -32,7 +32,7 @@ function run(
   probes: Partial<PageAutomationState>[],
   {
     platform = "bilibili" as PlatformId, options = createDefaultFillOptions(),
-    status = "success",
+    status = "success", documentId = undefined as string | undefined,
   } = {},
 ) {
   sendMessage.mockImplementation(async (_, message) => {
@@ -43,7 +43,7 @@ function run(
           ...(probes.shift() ?? ready),
         } };
       case "EXECUTE_UPLOAD_VIDEO":
-        return { ok: true, step: { status } };
+        return { ok: true, step: { status }, documentId };
       case "PREFILL_BILIBILI":
         // A slow content script must never stall progress polling or cancellation.
         return new Promise(() => {});
@@ -125,6 +125,25 @@ describe("B 站侧栏上传期间预填", () => {
     await vi.runAllTimersAsync();
     expect(await result).toMatchObject({ data: { outcome: "done" } });
     expect(types()).not.toContain("PREFILL_BILIBILI");
+  });
+
+  it("stops after navigation even if the next poll is already ready", async () => {
+    const result = run([{ ...idle, documentId: "doc-a" }, { ...ready, documentId: "doc-b" }], { documentId: "doc-a" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(types().at(-1)).toBe("EXECUTE_UPLOAD_VIDEO");
+    onUpdated.addListener.mock.calls[0][0](3, { status: "loading" }, {});
+    await vi.runAllTimersAsync();
+    expect(types()).not.toContain("EXECUTE_FILL");
+    expect(await result).toMatchObject({ data: { outcome: "failed" } });
+    expect(updatePublishState).not.toHaveBeenCalled();
+  });
+
+  it("binds the final fill to the document that received the upload", async () => {
+    const result = run([{ ...idle, documentId: "doc-a" }, { ...ready, documentId: "doc-a" }], { documentId: "doc-a" });
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({ data: { outcome: "done" } });
+    expect(messages().find((message) => message.type === "EXECUTE_FILL"))
+      .toMatchObject({ expectedDocumentId: "doc-a" });
   });
 
   it("does not touch a new document opened between video injection and the first progress poll", async () => {

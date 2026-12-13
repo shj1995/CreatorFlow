@@ -232,6 +232,8 @@ export type UploadWaitOutcome =
       state: PageAutomationState;
       uploadedVideo: boolean;
       skippedWait?: boolean;
+      /** Document that received this run's upload. Fill and publish must target the same one. */
+      uploadDocumentId?: string;
     }
   | {
       outcome: "needs_attention";
@@ -583,6 +585,7 @@ export async function runUploadThenWaitForReady(
 
   // 2B. Phase-aware upload injection
   let uploadedVideo = false;
+  let uploadDocumentId: string | undefined;
   let startPrefill: (() => void) | undefined;
   let wokeTabForInput = false;
   if (state.uploadPhase === "idle") {
@@ -826,10 +829,12 @@ export async function runUploadThenWaitForReady(
           };
         }
 
-        let uploadRes: { ok: true; step: FillStepResult } | { ok: false; error: string };
+        let uploadRes:
+          | { ok: true; step: FillStepResult; documentId?: string }
+          | { ok: false; error: string };
         try {
           uploadRes = await sendToTab<
-            { ok: true; step: FillStepResult } | { ok: false; error: string }
+            { ok: true; step: FillStepResult; documentId?: string } | { ok: false; error: string }
           >(tabId, {
             type: "EXECUTE_UPLOAD_VIDEO",
             work,
@@ -898,6 +903,9 @@ export async function runUploadThenWaitForReady(
         }
 
         uploadedVideo = true;
+        // Bilibili keeps the upload in the page that received the file. Other platforms may
+        // hand it to a new document (e.g. Douyin /upload -> /post/video), so they are not bound.
+        if (platform === "bilibili") uploadDocumentId = uploadRes.documentId;
         // Never arm this for a pre-existing upload or an ambiguous injection retry.
         if (platform === "bilibili" && uploadRes.step.status === "success" && !state.bilibiliMetadataReady) {
           startPrefill = params.onBilibiliFormReady;
@@ -970,7 +978,7 @@ export async function runUploadThenWaitForReady(
   while (true) {
     if (signal?.aborted) return cancelled(state);
     if (skipWaitSignal?.aborted) {
-      return { outcome: "ready", state, uploadedVideo, skippedWait: true };
+      return { outcome: "ready", state, uploadedVideo, skippedWait: true, uploadDocumentId };
     }
 
     let polled: PageAutomationState;
@@ -1013,6 +1021,16 @@ export async function runUploadThenWaitForReady(
     }
 
     state = polled;
+
+    // A reload or navigation drops the upload. Never treat another page's form as ours.
+    if (uploadDocumentId && state.documentId && state.documentId !== uploadDocumentId) {
+      return {
+        outcome: "failed",
+        stageMessage: "投稿页已刷新或跳转",
+        errorMessage: `上传期间 ${shortName} 投稿页被刷新或跳转，原视频上传已中断。为避免把资料填到其他稿件，已停止本次任务，请重新执行。`,
+        state,
+      };
+    }
 
     if (state.needsLogin || state.hasCaptcha) {
       return {
@@ -1208,5 +1226,6 @@ export async function runUploadThenWaitForReady(
     state,
     uploadedVideo,
     skippedWait: Boolean(skipWaitSignal?.aborted),
+    uploadDocumentId,
   };
 }

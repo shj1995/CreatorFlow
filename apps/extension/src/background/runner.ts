@@ -1050,6 +1050,7 @@ export class AccountRunnerController {
           work,
           platform,
           options: fillOptions,
+          expectedDocumentId: waitResult.uploadDocumentId,
           coverAsset: fillAssets.coverAsset,
           fourByThreeCoverAsset: fillAssets.fourByThreeCoverAsset,
           landscapeCoverAsset: fillAssets.landscapeCoverAsset,
@@ -1100,7 +1101,7 @@ export class AccountRunnerController {
             s.step === "shortTitle" ||
             s.step === "cover" ||
             s.step === "description" ||
-            (platform === "bilibili" && ["copyright", "topic", "tags"].includes(s.step))) &&
+            (platform === "bilibili" && ["copyright", "reprintRights", "topic", "tags"].includes(s.step))) &&
             s.status === "warning"),
       );
 
@@ -1125,6 +1126,20 @@ export class AccountRunnerController {
       const prePublishState = await this.probePageState(tabId, platform, signal);
       if (signal.aborted) {
         this.reportAbortedRunIfNeeded(run);
+        return;
+      }
+
+      const uploadDocumentId = waitResult.uploadDocumentId;
+      if (uploadDocumentId && prePublishState.documentId && prePublishState.documentId !== uploadDocumentId) {
+        await this.focusAttentionTab(tabId, { insideFillMutex: true });
+        this.sendJobProgress({
+          jobId: job.id,
+          status: "needs_attention",
+          tabId,
+          fillReport: report,
+          stageMessage: "发布前检测到投稿页已刷新或跳转，已暂停自动发布",
+          attentionReason: `${rule.shortName} 投稿页已不是上传视频的页面，已拦截自动点击发布，请在浏览器核对后手动发布。`,
+        });
         return;
       }
 
@@ -1176,6 +1191,7 @@ export class AccountRunnerController {
       >(tabId, {
         type: "EXECUTE_PUBLISH_CLICK",
         platform,
+        expectedDocumentId: uploadDocumentId,
       });
 
       if (signal.aborted) {

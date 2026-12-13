@@ -22,6 +22,14 @@ declare global {
   }
 }
 
+// A reload or navigation starts a new content script with a new id. The background
+// compares it with the id of the page that received the upload before filling or clicking.
+const documentId =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+const PAGE_CHANGED_ERROR = "投稿页在上传后已刷新或跳转，原视频上传已中断。为避免填到其他稿件，已停止，请重新执行";
+
 function decodeAsset(asset?: SerializedBinaryAsset | null): BinaryAssetPayload | null {
   if (!asset || !asset.base64) return null;
   return {
@@ -169,7 +177,7 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
     if (message.type === "CHECK_PAGE_STATE") {
       try {
         const state = inspectPlatformPageState(message.platform, document);
-        sendResponse({ ok: true, state });
+        sendResponse({ ok: true, state: { ...state, documentId } });
       } catch (err) {
         sendResponse({
           ok: false,
@@ -180,6 +188,10 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
     }
 
     if (message.type === "EXECUTE_PUBLISH_CLICK") {
+      if (message.expectedDocumentId && message.expectedDocumentId !== documentId) {
+        sendResponse({ ok: false, error: PAGE_CHANGED_ERROR });
+        return false;
+      }
       executeOptInPublishClick(message.platform, document)
         .then((result) => sendResponse({ ok: true, result }))
         .catch((err) => {
@@ -260,7 +272,7 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
           return res;
         });
 
-        return { ok: true, step };
+        return { ok: true, step, documentId };
       };
 
       run()
@@ -277,6 +289,9 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
 
     if (message.type === "EXECUTE_FILL") {
       const run = async () => {
+        if (message.expectedDocumentId && message.expectedDocumentId !== documentId) {
+          throw new Error(PAGE_CHANGED_ERROR);
+        }
         const adapter = getAdapterForUrl(window.location.href) ?? getAdapter(message.platform);
         if (!adapter) {
           throw new Error(`未找到平台适配器: ${message.platform}`);

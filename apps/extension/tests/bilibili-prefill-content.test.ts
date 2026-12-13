@@ -64,6 +64,20 @@ describe("B 站内容脚本上传预填消息", () => {
     vi.unstubAllGlobals();
   });
 
+  it("refuses to fill or click on a document other than the one that received the upload", async () => {
+    const submit = vi.fn();
+    document.querySelector("button")!.addEventListener("click", submit);
+    const own = (await send(probe)).state?.documentId;
+    expect(own).toEqual(expect.any(String));
+    const refused = await send({ ...fill, expectedDocumentId: "another-page" });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("刷新或跳转") });
+    expect(title().value).toBe("demo");
+    const click = await send({ type: "EXECUTE_PUBLISH_CLICK", platform: "bilibili", expectedDocumentId: "another-page" });
+    expect(click).toMatchObject({ ok: false, error: expect.stringContaining("刷新或跳转") });
+    expect(submit).not.toHaveBeenCalled();
+    expect((await send(probe)).state?.documentId).toBe(own);
+  });
+
   it("uses the live probe and honors the requested fields without touching submit", async () => {
     const submit = vi.fn();
     document.querySelector("button")!.addEventListener("click", submit);

@@ -34,6 +34,8 @@ export interface PageAutomationState {
   hasVideoInput: boolean;
   coverReady: boolean;
   bilibiliMetadataReady?: boolean;
+  /** Random id of the content script's document. Changes on reload or navigation. */
+  documentId?: string;
   chaptersReady: boolean;
   uploadError?: string;
   reason?: string;
@@ -179,7 +181,12 @@ export type ContentRequest =
   | { type: "DIAGNOSE_PAGE" }
   | { type: "CAPTURE_CURRENT_URL" }
   | { type: "CHECK_PAGE_STATE"; platform: PlatformId }
-  | { type: "EXECUTE_PUBLISH_CLICK"; platform: PlatformId }
+  | {
+      type: "EXECUTE_PUBLISH_CLICK";
+      platform: PlatformId;
+      /** Refuse to click when the page is no longer the document that received the upload. */
+      expectedDocumentId?: string;
+    }
   | {
       type: "VIDEO_TRANSFER_START";
       transferId: string;
@@ -211,6 +218,8 @@ export type ContentRequest =
       work: Work;
       platform: PlatformId;
       options: FillOptions;
+      /** Refuse to fill when the page is no longer the document that received the upload. */
+      expectedDocumentId?: string;
       coverAsset?: SerializedBinaryAsset | null;
       fourByThreeCoverAsset?: SerializedBinaryAsset | null;
       landscapeCoverAsset?: SerializedBinaryAsset | null;

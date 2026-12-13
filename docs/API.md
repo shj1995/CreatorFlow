@@ -325,7 +325,7 @@ CreatorFlow 完整实现了 **Model Context Protocol (JSON-RPC 2.0)**，兼容�
 
 **预填与人工终审**
 
-- `platforms.bilibili.creationStatement` 可选 `ai_generated`（含 AI 生成内容）或 `none`（内容无需标注）。更新时省略保留原值，传 `null` 清空。声明与转载权限冲突时保留页面设置并提示核对。
+- `platforms.bilibili.creationStatement` 可选 `ai_generated`（含 AI 生成内容）或 `none`（内容无需标注）。更新时省略保留原值，传 `null` 清空。声明与转载权限冲突时保留页面设置并提示核对。页面无法单独确认转载权限时，`reprintRights` 步骤报警告，全自动发布会暂停。
 - 扩展已配对、队列已开启且已登录 B 站时，可调用 `enqueue_publish_jobs`，传入 `{"workIds":["<作品 ID>"],"platforms":["bilibili"],"mode":"review"}`。**这会打开新标签页并真实上传视频**。已有上传时请在原页面使用「仅填充资料」。
 - 侧栏一键上传与 `review` 队列会在上传期间尝试预填标题、简介和普通标签，完成后复核。话题仅选唯一同名结果，保留手动选择。封面保存结果不明时请核对页面，避免重复上传。
 - 用 `list_publish_jobs` 按 `workId` 查询并核对任务 ID。`ready_to_publish` 表示等待人工终审，投稿前请检查 `fillReport.steps` 中的警告和错误。B 站自动发布模式遇到标签、话题或版权步骤的警告也会暂停。

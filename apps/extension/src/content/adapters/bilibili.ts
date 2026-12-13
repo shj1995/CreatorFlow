@@ -763,11 +763,26 @@ async function fillBilibiliLiveTags(
   const tagWrp = queryDeep<HTMLElement>(".tag-input-wrp", doc);
   const tagPre = tagWrp?.querySelector<HTMLElement>(".tag-pre-wrp");
   const tagInput = tagWrp?.querySelector<HTMLInputElement>("input.input-val, input");
-  if (!tagWrp || !tagPre || !tagInput || !isElementVisible(tagInput) || tagInput.disabled || tagInput.readOnly) {
+  if (!tagWrp || !tagPre || !tagInput || !isElementVisible(tagInput)) {
     return { handled: false };
   }
 
   const fast = isDomEngineFastMode();
+  // A locked live input must not fall through to the generic path, which counts
+  // attempts as added tags. The final fill waits briefly; the prefill does not wait.
+  const locked = () => tagInput.disabled || tagInput.readOnly;
+  if (locked() && !signal) {
+    const deadline = Date.now() + (fast ? 60 : 1_500);
+    while (locked() && Date.now() < deadline) await sleep(fast ? 10 : 100);
+  }
+  if (locked()) {
+    return { handled: true, result: {
+      status: "warning",
+      message: "标签输入框当前不可编辑，未添加标签，请手动添加：" +
+        desiredTags.map(t => t.replace(/^#/, "").trim()).filter(Boolean).join("、"),
+      selectorUsed: ".tag-input-wrp input",
+    } };
+  }
   const maxTags = 10;
   const targets: string[] = [];
   const seen = new Set<string>();
@@ -1959,7 +1974,53 @@ export const bilibiliAdapter: PlatformAdapter = {
       };
     });
 
-    // 11. Interactions & self-made declaration switches (禁止转载 / 允许二创 / 水印 / 字幕 / 活动标签)
+    const allowReprint = resolved.extra.allowReprint as boolean | undefined;
+    const separateStatement = () => Boolean(statement) || readStatement(doc) === statementLabels.ai_generated;
+
+    // 11. Reprint rights (允许 / 禁止转载). A separate step, so an unconfirmed
+    // choice always stops a fully automatic publish instead of hiding among toggles.
+    await executeStep("reprintRights", "设置转载权限", async () => {
+      if (!ctx.options.fillExtra) {
+        return { status: "skipped", message: "已跳过转载权限设置" };
+      }
+      if (allowReprint === undefined) {
+        return { status: "skipped", message: "未配置转载权限" };
+      }
+
+      await ensureMoreExpanded();
+      const wanted = allowReprint ? "允许转载" : "禁止转载";
+
+      if (separateStatement() || !ctx.options.fillOriginal) {
+        // Avoid generic text search here: it can match the combined self-made declaration.
+        const controls = queryAllDeep<HTMLLabelElement>("label", doc).filter((label) =>
+          isElementVisible(label) && !label.closest(".creation-statement-container") &&
+          /^(未经作者(授权|允许)[，, ]*)?禁止转载$/.test(normalizeText(label.textContent)));
+        const label = controls.length === 1 ? controls[0] : undefined;
+        const control = label?.control;
+        const ok = label?.matches(".bcc-checkbox")
+          ? await toggleBccCheckbox(label, !allowReprint)
+          : control instanceof HTMLInputElement && control.type === "checkbox" &&
+            !control.disabled && !control.closest(".creation-statement-container") &&
+            toggleControl(control, !allowReprint);
+        return ok
+          ? { status: "success", message: "已设置「" + wanted + "」" }
+          : { status: "warning", message: "页面没有可用的独立转载开关，未能确认「" + wanted + "」，请手动核对转载权限" };
+      }
+      if (selfMadeAuthHandledInStatement) {
+        return { status: "success", message: "已在创作声明中设置「" + wanted + "」" };
+      }
+      const res = await fillToggleSetting({
+        platform: PLATFORM_ID,
+        labelKeywords: ["未经作者授权 禁止转载", "未经作者授权禁止转载", "禁止转载"],
+        desiredState: !allowReprint,
+        doc,
+      });
+      return res.ok
+        ? { status: "success", message: "已设置「" + wanted + "」" }
+        : { status: "warning", message: "未找到禁止转载开关，未能确认「" + wanted + "」，请手动核对转载权限" };
+    });
+
+    // 12. Interactions & self-made declaration switches (允许二创 / 水印 / 字幕)
     await executeStep("interactions", "配置互动与声明选项", async () => {
       if (!ctx.options.fillExtra) {
         return { status: "skipped", message: "已跳过互动与声明选项" };
@@ -1970,39 +2031,7 @@ export const bilibiliAdapter: PlatformAdapter = {
       const applied: string[] = [];
       const missed: string[] = [];
 
-      const allowReprint = resolved.extra.allowReprint as boolean | undefined;
-      const separateStatement = Boolean(statement) || readStatement(doc) === statementLabels.ai_generated;
       if (allowReprint !== undefined) {
-        if (separateStatement || !ctx.options.fillOriginal) {
-          // Avoid generic text search here: it can match the combined self-made declaration.
-          const controls = queryAllDeep<HTMLLabelElement>("label", doc).filter((label) =>
-            isElementVisible(label) && !label.closest(".creation-statement-container") &&
-            /^(未经作者(授权|允许)[，, ]*)?禁止转载$/.test(normalizeText(label.textContent)));
-          const label = controls.length === 1 ? controls[0] : undefined;
-          const control = label?.control;
-          const ok = label?.matches(".bcc-checkbox")
-            ? await toggleBccCheckbox(label, !allowReprint)
-            : control instanceof HTMLInputElement && control.type === "checkbox" &&
-              !control.disabled && !control.closest(".creation-statement-container") &&
-              toggleControl(control, !allowReprint);
-          if (ok) applied.push(allowReprint ? "允许转载" : "禁止转载");
-          else missed.push("转载权限（请单独核对）");
-        } else if (selfMadeAuthHandledInStatement) {
-          applied.push(allowReprint ? "允许转载(创作声明)" : "禁止转载(创作声明)");
-        } else {
-          const res = await fillToggleSetting({
-            platform: PLATFORM_ID,
-            labelKeywords: ["未经作者授权 禁止转载", "未经作者授权禁止转载", "禁止转载"],
-            desiredState: !allowReprint,
-            doc,
-          });
-          if (res.ok) {
-            applied.push(allowReprint ? "允许转载" : "禁止转载");
-          } else {
-            missed.push("禁止转载");
-          }
-        }
-
         // Live Bilibili `允许二创` (`label.bcc-checkbox`) or legacy toggle
         const liveRemixLabel = queryAllDeep<HTMLElement>("label.bcc-checkbox", doc).find(
           (l) => isElementVisible(l) && normalizeText(l.textContent) === "允许二创",
@@ -2028,7 +2057,7 @@ export const bilibiliAdapter: PlatformAdapter = {
       }
 
       // Legacy 自制声明 toggle (only when not already handled via live 创作声明)
-      if (ctx.options.fillOriginal && !separateStatement &&
+      if (ctx.options.fillOriginal && !separateStatement() &&
           (resolved.extra.copyright ?? "original") === "original" && !selfMadeAuthHandledInStatement) {
         const selfDecl = await fillToggleSetting({
           platform: PLATFORM_ID,
@@ -2109,7 +2138,7 @@ export const bilibiliAdapter: PlatformAdapter = {
       };
     });
 
-    // 12. Scheduled publish (定时发布)
+    // 13. Scheduled publish (定时发布)
     await executeStep("schedule", "设置定时发布", () =>
       fillScheduleField(PLATFORM_ID, ctx, resolved.scheduledAt, {
         toggleKeywords: ["定时发布", "定时投稿"],

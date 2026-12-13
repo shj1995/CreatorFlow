@@ -1108,6 +1108,7 @@ async function handleMessage(
           work,
           platform,
           options: effectiveOptions,
+          expectedDocumentId: waitOutcome.uploadDocumentId,
           coverAsset: assets.coverAsset,
           fourByThreeCoverAsset: assets.fourByThreeCoverAsset,
           landscapeCoverAsset: assets.landscapeCoverAsset,

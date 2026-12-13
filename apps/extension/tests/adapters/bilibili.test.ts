@@ -652,6 +652,29 @@ describe("bilibiliAdapter", () => {
     expect(live.state.selfMadeNoReprint).toBe(false);
   });
 
+  it.each(["disabled", "readOnly"] as const)("reports unconfirmed tags on a %s input", async prop => {
+    const { ctx, tagInput, work } = uploadForm();
+    work.common.tags = ["自然观察"];
+    const locked = tagInput.cloneNode(true) as HTMLInputElement;
+    locked[prop] = true;
+    tagInput.replaceWith(locked);
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(document.querySelector(".tag-pre-wrp")?.textContent).not.toContain("自然观察");
+    expect(report.steps.find(s => s.step === "tags")?.status).toBe("warning");
+  });
+
+  it("reports a rights issue when the declaration is set but no independent no-reprint control exists", async () => {
+    const { live, ctx } = uploadForm();
+    ctx.options.fillExtra = true;
+    const report = await bilibiliAdapter.fill(ctx);
+    expect(live.state.statementOption).toBe("含AI生成内容");
+    expect(live.state.selfMadeNoReprint).toBe(false);
+    expect(report.steps.some(s =>
+      ["copyright", "interactions", "reprintRights"].includes(s.step) &&
+      s.status === "warning" && s.message.includes("转载"),
+    )).toBe(true);
+  });
+
   it("can operate a separate reprint checkbox without altering the AI option", async () => {
     const { live, ctx, work } = uploadForm();
     ctx.options.fillExtra = true;
@@ -699,7 +722,9 @@ describe("bilibiliAdapter", () => {
 
     expect(report.platform).toBe("bilibili");
     expect(report.errorCount).toBe(0);
-    expect(report.warningCount).toBe(0);
+    // The legacy activity list gives no selected state, so the topic stays a warning.
+    expect(report.warningCount).toBe(1);
+    expect(report.steps.find((s) => s.step === "topic")?.status).toBe("warning");
     expect(report.successCount).toBeGreaterThanOrEqual(11);
     expect(progressSteps).toEqual(report.steps.map((s) => s.step));
 

@@ -427,6 +427,48 @@ describe("Upload-First-Wait-Then-Fill Pipeline Orchestrator", () => {
     expect(waitForLoadCalls).toBe(3);
   });
 
+  it.each(["bilibili", "douyin"] as const)(
+    "binds only a Bilibili upload to the document that received it (%s)", async (platform) => {
+      let probes = 0;
+      const outcome = await runUploadThenWaitForReady({
+        tabId: 3,
+        platform,
+        work: makeWork({ chapters: [] }),
+        settings: createDefaultExtensionSettings(),
+        streamVideo: async () => ({
+          ok: true, transferId: "tx-doc", fileName: "demo.mp4", mimeType: "video/mp4", sizeBytes: 1024,
+        }),
+        sendToTab: async (_tabId, msg: ContentRequest) => {
+          if (msg.type === "EXECUTE_UPLOAD_VIDEO") {
+            return {
+              ok: true, documentId: "doc-a",
+              step: { step: "video", label: "上传视频", status: "success", message: "ok", durationMs: 1 },
+            } as never;
+          }
+          if (msg.type === "CHECK_PAGE_STATE") {
+            probes += 1;
+            return {
+              ok: true,
+              state: probes === 1
+                ? makeState(platform, { uploadPhase: "idle", hasVideoInput: true, documentId: "doc-a" })
+                : makeState(platform, { uploadPhase: "ready", coverReady: true, documentId: "doc-b" }),
+            } as never;
+          }
+          return { ok: true } as never;
+        },
+        checkTabExists: async () => true,
+        waitForTabLoad: async () => true,
+        sleepImpl: async () => {},
+        timings: { pollIntervalMs: 5, postInjectSettleMs: 1, postReadySettleMs: 1 },
+      });
+      if (platform === "bilibili") {
+        expect(outcome.outcome).toBe("failed");
+      } else {
+        expect(outcome).toMatchObject({ outcome: "ready", uploadDocumentId: undefined });
+      }
+    },
+  );
+
   it("handles chapter-unlock grace window: waits for chaptersReady on eligible videos, exits immediately when unlocked, and gracefully proceeds after grace expires", async () => {
     // Duration eligibility checks
     expect(shouldWaitForChapters(makeWork({ video: { localPath: "/a.mp4", durationSecs: 25 } }), "douyin")).toBe(false);

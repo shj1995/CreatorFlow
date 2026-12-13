@@ -247,7 +247,8 @@ export async function fillBilibiliTopic(doc: Document, rawName: string): Promise
       !row.matches("[aria-pressed], [aria-selected], [aria-checked], " + SELECTED)) {
       legacyClicks.set(row, name);
       if (visible(doc, DIALOG).length) throw new Error("旧版页面弹出确认窗口，请手动核对");
-      return { status: "success", message: prefix + "已点击，旧版页面未提供选中状态，请复核", selectorUsed: selector };
+      // Unverifiable, so not a success: a fully automatic publish must stop here.
+      return { status: "warning", message: prefix + "已点击，旧版页面未提供选中状态，请复核", selectorUsed: selector };
     }
     await waitFor(() => checkSelection(doc, name) || undefined, 2800, "点击后未能验证话题已添加，请手动核对标签栏");
     return { status: "success", message: prefix + "已从推荐列表选中并验证", selectorUsed: selector };

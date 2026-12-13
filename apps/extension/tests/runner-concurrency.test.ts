@@ -312,12 +312,131 @@ describe("AccountRunnerController — Multi-Platform Concurrency & Resilience", 
     expect(runner.getStatus().activeJobId).toBeNull();
   });
 
-  it.each(["review", "cancel", "captcha", "auto_publish", "copyright", "topic", "tags"])(
+  it("never requests an automatic click with unresolved Bilibili reprint rights", async () => {
+    const ws = new MockWebSocket("ws://local");
+    const seen: string[] = [];
+    const runner = new AccountRunnerController({
+      getSettings: async () => ({ ...createDefaultExtensionSettings(), accountId: "acc-test" }),
+      createWebSocket: () => ws as unknown as WebSocket,
+      inspectActiveTab: async () => ({ platform: null, url: "" }),
+      syncSidePanelForTab: async () => {},
+      broadcastEvent: () => {},
+      createTab: async () => ({ id: 500, windowId: 1 }),
+      waitForTabLoad: async () => true,
+      checkTabExists: async () => true,
+      focusTab: async () => {},
+      fetchAppSettings: async () => null,
+      prepareAssets: async () => ({
+        coverAsset: null, fourByThreeCoverAsset: null, landscapeCoverAsset: null,
+        portraitCoverAsset: null, videoAsset: null, warnings: [],
+      }),
+      tabPostLoadSettleMs: 1,
+      fillFocusSettleMs: 1,
+      publishJitterRangeMs: [1, 1],
+      uploadWaitTimings: { pollIntervalMs: 5, postReadySettleMs: 1 },
+      sendToTabWithInjection: async (_id, msg) => {
+        if (msg.type === "CHECK_PAGE_STATE") return { ok: true, state: makeState("bilibili", {
+          url: "https://member.bilibili.com/platform/upload/video/frame",
+        }) } as never;
+        seen.push(msg.type);
+        if (msg.type === "EXECUTE_FILL") {
+          const report = makeReport(msg.work.id, msg.platform);
+          report.warningCount = 1;
+          report.steps.push(
+            { step: "copyright", label: "设置创作声明", status: "success", message: "已核对创作声明「含AI生成内容」", durationMs: 1 },
+            { step: "interactions", label: "配置互动与声明选项", status: "success", message: "已配置：开启水印", durationMs: 1 },
+            { step: "reprintRights", label: "设置转载权限", status: "warning", message: "页面没有可用的独立转载开关，未能确认「禁止转载」，请手动核对转载权限", durationMs: 1 },
+          );
+          return { ok: true, report } as never;
+        }
+        return { ok: false, error: "unexpected action" } as never;
+      },
+    });
+    activeRunners.push(runner);
+    await runner.syncWithSettings(false);
+    ws.triggerOpen();
+    const job = makeJob("review-rights", "bilibili", { mode: "auto_publish" });
+    ws.receive({ type: "job.dispatch", payload: { job, work: makeWork() } });
+    await waitUntil(() => runner.getStatus().activeJobs.length === 0);
+    expect(seen).toEqual(["EXECUTE_FILL"]);
+    expect(ws.jobProgressFrames().at(-1)?.status).toBe("needs_attention");
+  });
+
+  it.each(["during upload", "before publish"] as const)(
+    "never fills or clicks on a Bilibili page that replaced the upload document (%s)", async when => {
+      const ws = new MockWebSocket("ws://local");
+      const seen: ContentRequest[] = [];
+      let probes = 0;
+      const runner = new AccountRunnerController({
+        getSettings: async () => ({ ...createDefaultExtensionSettings(), accountId: "acc-test" }),
+        createWebSocket: () => ws as unknown as WebSocket,
+        inspectActiveTab: async () => ({ platform: null, url: "" }),
+        syncSidePanelForTab: async () => {},
+        broadcastEvent: () => {},
+        createTab: async () => ({ id: 500, windowId: 1 }),
+        waitForTabLoad: async () => true,
+        checkTabExists: async () => true,
+        focusTab: async () => {},
+        fetchAppSettings: async () => null,
+        prepareAssets: async () => ({
+          coverAsset: null, fourByThreeCoverAsset: null, landscapeCoverAsset: null,
+          portraitCoverAsset: null, videoAsset: null, warnings: [],
+        }),
+        streamVideo: async () => ({
+          ok: true, transferId: "tx", fileName: "video.mp4", mimeType: "video/mp4", sizeBytes: 1024,
+        }),
+        tabPostLoadSettleMs: 1,
+        fillFocusSettleMs: 1,
+        publishJitterRangeMs: [1, 1],
+        uploadWaitTimings: { pollIntervalMs: 5, postInjectSettleMs: 1, postReadySettleMs: 1, progressThrottleMs: 0 },
+        sendToTabWithInjection: async (_id, msg) => {
+          if (msg.type === "CHECK_PAGE_STATE") {
+            probes++;
+            const idle = probes === 1;
+            const ready = probes > 2;
+            const replaced = when === "during upload"
+              ? probes >= 3
+              : seen.some(m => m.type === "EXECUTE_FILL");
+            return { ok: true, state: makeState("bilibili", {
+              url: "https://member.bilibili.com/platform/upload/video/frame",
+              uploadPhase: idle ? "idle" : ready ? "ready" : "uploading",
+              uploading: !idle && !ready, videoReady: ready, hasVideoInput: idle,
+              uploadProgress: idle ? null : ready ? 100 : 30,
+              documentId: replaced ? "doc-b" : "doc-a",
+            }) } as never;
+          }
+          seen.push(msg);
+          if (msg.type === "EXECUTE_UPLOAD_VIDEO") {
+            return { ok: true, step: { status: "success" }, documentId: "doc-a" } as never;
+          }
+          if (msg.type === "EXECUTE_FILL") return { ok: true, report: makeReport(msg.work.id, msg.platform) } as never;
+          return { ok: true, result: { clicked: true, published: true, needsVerification: false } } as never;
+        },
+      });
+      activeRunners.push(runner);
+      await runner.syncWithSettings(false);
+      ws.triggerOpen();
+      const job = makeJob("job-replaced", "bilibili", { mode: "auto_publish" });
+      ws.receive({ type: "job.dispatch", payload: { job, work: makeWork() } });
+      await waitUntil(() => runner.getStatus().activeJobs.length === 0);
+      const actions = seen.map(m => m.type);
+      if (when === "during upload") {
+        expect(actions).toEqual(["EXECUTE_UPLOAD_VIDEO"]);
+        expect(ws.jobProgressFrames().at(-1)?.status).toBe("failed");
+        return;
+      }
+      expect(actions).toEqual(["EXECUTE_UPLOAD_VIDEO", "EXECUTE_FILL"]);
+      expect(seen[1]).toMatchObject({ expectedDocumentId: "doc-a" });
+      expect(ws.jobProgressFrames().at(-1)?.status).toBe("needs_attention");
+    },
+  );
+
+  it.each(["review", "cancel", "captcha", "auto_publish", "copyright", "reprintRights", "topic", "tags"])(
     "binds one Bilibili review prefill to the final fill or cancellation (%s)", async mode => {
       const ws = new MockWebSocket("ws://local");
       const seen: ContentRequest[] = [];
       const noInjection: string[] = [];
-      const warning = ["copyright", "topic", "tags"].includes(mode);
+      const warning = ["copyright", "reprintRights", "topic", "tags"].includes(mode);
       let probes = 0;
       const runner = new AccountRunnerController({
         getSettings: async () => ({ ...createDefaultExtensionSettings(), accountId: "acc-test" }),

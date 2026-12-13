@@ -210,6 +210,12 @@ describe("Bilibili topic selection", () => {
     expect(s.opened).toHaveBeenCalledOnce();
   });
 
+  it("warns when the legacy activity button has no observable selection", async () => {
+    document.body.innerHTML = '<div class="activity-list"><button>自然观察</button></div>';
+    const result = await fill("自然观察");
+    expect(result.status).toBe("warning");
+  });
+
   it("handles empty input and legacy pages without a second click", async () => {
     document.body.innerHTML = `<div class="activity-list"><button>${near}</button><button>${topic}</button></div>`;
     const clicked = vi.fn();
