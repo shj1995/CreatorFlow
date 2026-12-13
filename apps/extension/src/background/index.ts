@@ -38,7 +38,7 @@ import {
   handlePairingTabIfMatched,
   RUNNER_KEEPALIVE_ALARM,
 } from "./runner";
-import { runUploadThenWaitForReady } from "./upload-wait";
+import { runUploadThenWaitForReady, startBilibiliPrefill } from "./upload-wait";
 
 const SIDEPANEL_PATH = "sidepanel.html";
 
@@ -180,10 +180,12 @@ function broadcastEvent(event: BroadcastEvent): void {
 async function sendToTabWithInjection<TResponse>(
   tabId: number,
   message: ContentRequest,
+  injectIfMissing = true,
 ): Promise<TResponse> {
   try {
     return (await chrome.tabs.sendMessage(tabId, message)) as TResponse;
   } catch (err) {
+    if (!injectIfMissing) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     if (
       msg.includes("Receiving end does not exist") ||
@@ -261,6 +263,8 @@ interface SidePanelPipelineRun {
   platform: PlatformId;
   abortController: AbortController;
   skipWaitController: AbortController;
+  prefill?: ReturnType<typeof startBilibiliPrefill>;
+  pageChanged?: boolean;
 }
 
 const activeSidePanelPipelines = new Map<number, SidePanelPipelineRun>();
@@ -354,6 +358,11 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  const pipeline = activeSidePanelPipelines.get(tabId);
+  if (pipeline?.platform === "bilibili" && (changeInfo.status === "loading" || changeInfo.url)) {
+    pipeline.pageChanged = true;
+    if (pipeline.prefill) pipeline.abortController.abort();
+  }
   if (!changeInfo.url && changeInfo.status !== "complete") return;
   const url = changeInfo.url ?? tab.url ?? tab.pendingUrl;
   await Promise.all([updateBadgeForTab(tabId, url), syncSidePanelForTab(tabId, url)]);
@@ -994,6 +1003,16 @@ async function handleMessage(
           }
         }
 
+        const baseOptions = request.options ?? settings.fillOptions;
+        const effectiveOptions = {
+          ...baseOptions,
+          uploadVideoSmallOnly: false,
+          tagPlacement:
+            (settings.tagPlacementOverridden
+              ? baseOptions.tagPlacement
+              : (desktopTagPlacement ?? baseOptions.tagPlacement)) ?? "append_newline",
+        };
+
         // Step 1: Upload video (if idle) & wait for platform upload/cover completion
         const waitOutcome = await runUploadThenWaitForReady({
           tabId,
@@ -1004,6 +1023,12 @@ async function handleMessage(
           sendToTab: sendToTabWithInjection,
           signal: abortController.signal,
           skipWaitSignal: skipWaitController.signal,
+          onBilibiliFormReady: () => {
+            if (pipelineRun.pageChanged) return abortController.abort();
+            pipelineRun.prefill = startBilibiliPrefill(sendToTabWithInjection, tabId, abortController.signal, {
+              type: "PREFILL_BILIBILI", runId, work, options: effectiveOptions, customSelectors: mergedPlatformSelectors,
+            });
+          },
           onStage: (ev) => {
             emitStage(ev.stage, ev.message, {
               uploadProgress: ev.uploadProgress,
@@ -1013,14 +1038,15 @@ async function handleMessage(
           },
         });
 
-        if (waitOutcome.outcome === "cancelled") {
-          emitStage("cancelled", waitOutcome.stageMessage, { canSkipWait: false });
+        if (waitOutcome.outcome === "cancelled" || abortController.signal.aborted) {
+          const message = waitOutcome.outcome === "cancelled" ? waitOutcome.stageMessage : "任务已取消";
+          emitStage("cancelled", message, { canSkipWait: false });
           return {
             ok: true,
             data: {
               warnings: [],
               outcome: "cancelled",
-              message: waitOutcome.stageMessage,
+              message,
             },
           };
         }
@@ -1052,16 +1078,6 @@ async function handleMessage(
         }
 
         // Step 2: Run full Smart Metadata Fill (never re-uploads video)
-        const baseOptions = request.options ?? settings.fillOptions;
-        const effectiveOptions = {
-          ...baseOptions,
-          uploadVideoSmallOnly: false,
-          tagPlacement:
-            (settings.tagPlacementOverridden
-              ? baseOptions.tagPlacement
-              : (desktopTagPlacement ?? baseOptions.tagPlacement)) ?? "append_newline",
-        };
-
         emitStage(
           "filling",
           waitOutcome.skippedWait
@@ -1098,13 +1114,14 @@ async function handleMessage(
           portraitCoverAsset: assets.portraitCoverAsset,
           videoAsset: null,
           customSelectors: mergedPlatformSelectors,
-        });
+        }, !pipelineRun.prefill);
 
         if (!response.ok) {
           emitStage("error", response.error, { canSkipWait: false });
           return { ok: false, error: response.error };
         }
 
+        pipelineRun.prefill?.finish();
         const report = response.report;
         const currentState = work.publishStates[platform];
         const nextStatus =
@@ -1146,6 +1163,7 @@ async function handleMessage(
         emitStage("error", msg, { canSkipWait: false });
         return { ok: false, error: msg };
       } finally {
+        pipelineRun.prefill?.cancel();
         if (activeSidePanelPipelines.get(tabId)?.runId === runId) {
           activeSidePanelPipelines.delete(tabId);
         }

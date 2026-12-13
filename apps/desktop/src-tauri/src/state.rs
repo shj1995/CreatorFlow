@@ -16,6 +16,8 @@ use crate::models::{
     WsEvent, DEFAULT_ACCOUNT_ID,
 };
 
+mod bilibili;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub host: String,
@@ -68,6 +70,7 @@ impl AppConfig {
 pub struct ConnectedExtensionEntry {
     pub info: ConnectedExtensionSession,
     pub tx: mpsc::UnboundedSender<WsEvent>,
+    queries: Option<Arc<bilibili::PendingQueries>>,
 }
 
 #[derive(Clone)]
@@ -167,20 +170,38 @@ impl AppState {
         extension_version: Option<String>,
         tx: mpsc::UnboundedSender<WsEvent>,
     ) {
+        self.register_ws_session(client_id, account_id, platform, url, extension_version, tx, false);
+    }
+
+    pub(crate) fn register_ws_session(
+        &self,
+        client_id: String,
+        account_id: Option<String>,
+        platform: Option<PlatformId>,
+        url: Option<String>,
+        extension_version: Option<String>,
+        tx: mpsc::UnboundedSender<WsEvent>,
+        bilibili_query: bool,
+    ) {
         let now = Utc::now().to_rfc3339();
         let resolved_account = account_id
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+            .filter(|s| !s.is_empty());
+        let query_capable = bilibili_query && resolved_account.is_some();
+        let resolved_account = resolved_account.unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
 
         let sessions_snapshot = {
             let Ok(mut map) = self.extension_sessions.write() else {
                 return;
             };
-            let connected_at = map
+            let previous = map
                 .get(&client_id)
+                .filter(|e| e.tx.same_channel(&tx) && e.info.account_id == resolved_account);
+            let connected_at = previous
                 .map(|e| e.info.connected_at.clone())
                 .unwrap_or_else(|| now.clone());
+            // Reuse pending requests only for heartbeats on the same socket and account.
+            let queries = query_capable.then(|| previous.and_then(|e| e.queries.clone()).unwrap_or_default());
             map.insert(
                 client_id.clone(),
                 ConnectedExtensionEntry {
@@ -190,10 +211,12 @@ impl AppState {
                         platform,
                         url,
                         extension_version,
+                        bilibili_query: query_capable,
                         connected_at,
                         last_seen_at: now,
                     },
                     tx,
+                    queries,
                 },
             );
             self.extension_clients.store(map.len(), Ordering::Relaxed);
@@ -204,17 +227,25 @@ impl AppState {
         self.scheduler_notify.notify_one();
     }
 
-    pub fn unregister_extension_session(&self, client_id: &str) {
+    pub(crate) fn unregister_extension_session(
+        &self,
+        client_id: &str,
+        tx: &mpsc::UnboundedSender<WsEvent>,
+    ) -> bool {
         let sessions_snapshot = {
             let Ok(mut map) = self.extension_sessions.write() else {
-                return;
+                return false;
             };
+            if !map.get(client_id).is_some_and(|e| e.tx.same_channel(tx)) {
+                return false;
+            }
             map.remove(client_id);
             self.extension_clients.store(map.len(), Ordering::Relaxed);
             map.values().map(|e| e.info.clone()).collect::<Vec<_>>()
         };
 
         self.broadcast("extension.sessions", json!({ "sessions": sessions_snapshot }));
+        true
     }
 
     pub fn list_extension_sessions(&self) -> Vec<ConnectedExtensionSession> {

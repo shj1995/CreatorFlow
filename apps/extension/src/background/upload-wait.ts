@@ -275,7 +275,7 @@ export interface RunUploadThenWaitParams {
   work: Work;
   settings: ExtensionSettings;
   customSelectors?: Record<string, string>;
-  sendToTab: <TResponse>(tabId: number, message: ContentRequest) => Promise<TResponse>;
+  sendToTab: <TResponse>(tabId: number, message: ContentRequest, injectIfMissing?: boolean) => Promise<TResponse>;
   streamVideo?: (
     settings: ExtensionSettings,
     work: Work,
@@ -291,7 +291,34 @@ export interface RunUploadThenWaitParams {
   signal?: AbortSignal;
   skipWaitSignal?: AbortSignal;
   onStage?: (event: UploadWaitStageEvent) => void;
+  /** Only for a form that appeared during this run's own upload. */
+  onBilibiliFormReady?: () => void;
   timings?: UploadWaitTimingOptions;
+}
+
+// Both review jobs and the side panel use the existing content script only.
+// Neither a failed prefill nor its cancellation should trigger injection or delay upload polling.
+export function startBilibiliPrefill(
+  send: RunUploadThenWaitParams["sendToTab"],
+  tabId: number,
+  signal: AbortSignal,
+  request: Extract<ContentRequest, { type: "PREFILL_BILIBILI" }>,
+) {
+  const { fillTitle, fillDescription, fillTags } = request.options;
+  if (signal.aborted || !(fillTitle || fillDescription || fillTags)) return;
+  let active = true;
+  const finish = () => {
+    active = false;
+    signal.removeEventListener("abort", cancel);
+  };
+  const cancel = () => {
+    if (!active) return;
+    finish();
+    void send(tabId, { type: "CANCEL_BILIBILI_PREFILL", runId: request.runId }, false).catch(() => {});
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  void send(tabId, request, false).catch(() => {});
+  return { cancel, finish };
 }
 
 const DEFAULT_TIMINGS: Required<UploadWaitTimingOptions> = {
@@ -556,6 +583,7 @@ export async function runUploadThenWaitForReady(
 
   // 2B. Phase-aware upload injection
   let uploadedVideo = false;
+  let startPrefill: (() => void) | undefined;
   let wokeTabForInput = false;
   if (state.uploadPhase === "idle") {
     // Wait up to inputWaitTimeoutMs (default 25s) for <input type="file"> SPA hydration.
@@ -870,6 +898,10 @@ export async function runUploadThenWaitForReady(
         }
 
         uploadedVideo = true;
+        // Never arm this for a pre-existing upload or an ambiguous injection retry.
+        if (platform === "bilibili" && uploadRes.step.status === "success" && !state.bilibiliMetadataReady) {
+          startPrefill = params.onBilibiliFormReady;
+        }
         await sleep(t.postInjectSettleMs, signal, skipWaitSignal);
         if (signal?.aborted) return cancelled(state);
         break;
@@ -1089,6 +1121,19 @@ export async function runUploadThenWaitForReady(
         attentionReason: `视频上传/解析连续 ${Math.round(t.stallTimeoutMs / 1000)} 秒无进展${formatDiagnosticSnapshot(state)}，请在浏览器确认上传状态，待编辑表单与封面就绪后点击「继续执行」。`,
         state,
       };
+    }
+
+    if (
+      startPrefill &&
+      state.platform === "bilibili" &&
+      /^https:\/\/member\.bilibili\.com\/platform\/upload\/video(?:[/?#]|$)/i.test(state.url) &&
+      state.uploadPhase === "uploading" &&
+      state.uploading &&
+      state.bilibiliMetadataReady &&
+      !skipWaitSignal?.aborted
+    ) {
+      startPrefill();
+      startPrefill = undefined;
     }
 
     emitWaitingStage(

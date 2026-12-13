@@ -24,6 +24,7 @@ coverage/
 .env
 .env.local
 .env.*.local
+bilibili.cookie
 *.log
 npm-debug.log*
 pnpm-debug.log*

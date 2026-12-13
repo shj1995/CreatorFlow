@@ -350,7 +350,7 @@ export function QueueView({ onOpenWork, onOpenEnqueueModal }: QueueViewProps) {
             </div>
           </div>
           <p className="mt-0.5 text-[12px] text-ink-secondary">
-            同账号跨平台默认并发执行（同平台自动串行防冲突），支持按需切换错峰串行；严格先上传视频待传完再填资料，遇登录过期、验证或大文件自动暂停接管
+            同一账号默认跨平台并发、同平台串行，也可切换为错峰串行。遇到登录过期、验证或大文件时，队列会暂停并提示你处理。
           </p>
         </div>
 

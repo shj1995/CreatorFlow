@@ -8,6 +8,7 @@ import {
 import { base64ToUint8Array } from "../shared/binary";
 import type { ContentRequest, SerializedBinaryAsset } from "../shared/messages";
 import { getAdapter, getAdapterForUrl } from "./adapters/registry";
+import { prefillBilibiliMetadata, watchBilibiliEdits, type BilibiliFillContext } from "./adapters/bilibili";
 import { fillSmallVideoUpload } from "./adapters/shared";
 import {
   executeOptInPublishClick,
@@ -39,6 +40,20 @@ interface PendingVideoTransfer {
 }
 
 const pendingVideoTransfers = new Map<string, PendingVideoTransfer>();
+
+// One content script per document. Join only the prefill of this exact upload.
+let pendingPrefill: {
+  runId: string;
+  workId: string;
+  controller: AbortController;
+  edits: ReturnType<typeof watchBilibiliEdits>;
+  done: Promise<void>;
+} | undefined;
+
+function cancelPrefill() {
+  pendingPrefill?.controller.abort();
+  pendingPrefill = undefined;
+}
 
 function pruneStaleVideoTransfers(): void {
   const cutoff = Date.now() - 5 * 60 * 1000;
@@ -176,7 +191,42 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
       return true;
     }
 
+    if (message.type === "CANCEL_BILIBILI_PREFILL") {
+      if (pendingPrefill?.runId === message.runId) cancelPrefill();
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === "PREFILL_BILIBILI") {
+      try {
+        if (pendingPrefill?.runId !== message.runId) {
+          const state = inspectPlatformPageState("bilibili", document);
+          if (getAdapterForUrl(window.location.href)?.id !== "bilibili" ||
+              state.uploadPhase !== "uploading" || !state.uploading || !state.bilibiliMetadataReady) {
+            sendResponse({ ok: false, error: "投稿表单尚不可用，等待正式填充" });
+            return false;
+          }
+          cancelPrefill();
+          const controller = new AbortController();
+          const edits = watchBilibiliEdits(document, controller.signal);
+          const timeout = setTimeout(() => controller.abort(), 12_000);
+          const done = prefillBilibiliMetadata({
+            work: message.work, options: message.options,
+            customSelectors: message.customSelectors, doc: document, bilibiliEdits: edits,
+          }, controller.signal)
+            .catch(() => { /* The final fill will inspect every field again. */ })
+            .finally(() => clearTimeout(timeout));
+          pendingPrefill = { runId: message.runId, workId: message.work.id, controller, edits, done };
+        }
+        sendResponse({ ok: true });
+      } catch (error) {
+        sendResponse({ ok: false, error: String(error) });
+      }
+      return false;
+    }
+
     if (message.type === "EXECUTE_UPLOAD_VIDEO") {
+      cancelPrefill();
       const run = async () => {
         const videoFile = consumeTransferredVideoFile(message.videoTransferId);
         const ctx: FillContext & { videoFile?: File | null } = {
@@ -232,10 +282,29 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
           throw new Error(`未找到平台适配器: ${message.platform}`);
         }
 
+        const prefill = pendingPrefill;
+        if (prefill && prefill.runId === message.runId) {
+          if (adapter.id !== "bilibili" || message.platform !== "bilibili" ||
+              prefill.workId !== message.work.id) {
+            cancelPrefill();
+            throw new Error("投稿页或作品已变化，停止填写");
+          }
+          await prefill.done;
+          if (pendingPrefill !== prefill) throw new Error("上传期间的预填任务已取消");
+          const state = inspectPlatformPageState("bilibili", document);
+          if (getAdapterForUrl(window.location.href)?.id !== "bilibili" ||
+              state.needsLogin || state.hasCaptcha || state.uploadError) {
+            cancelPrefill();
+            throw new Error(state.reason || "投稿页状态已变化，停止填写");
+          }
+        } else {
+          cancelPrefill();
+        }
         const videoFile = consumeTransferredVideoFile(message.videoTransferId);
-        const ctx: FillContext & { videoFile?: File | null } = {
+        const ctx: BilibiliFillContext & { videoFile?: File | null } = {
           work: message.work,
           options: message.options,
+          bilibiliEdits: pendingPrefill?.edits,
           coverAsset: decodeAsset(message.coverAsset),
           fourByThreeCoverAsset: decodeAsset(message.fourByThreeCoverAsset),
           landscapeCoverAsset: decodeAsset(message.landscapeCoverAsset),
@@ -259,8 +328,12 @@ if (!window.__CREATORFLOW_CONTENT_LOADED__) {
           },
         };
 
-        const report = await adapter.fill(ctx);
-        return { ok: true, report };
+        try {
+          const report = await adapter.fill(ctx);
+          return { ok: true, report };
+        } finally {
+          if (prefill && prefill === pendingPrefill) cancelPrefill();
+        }
       };
 
       run()

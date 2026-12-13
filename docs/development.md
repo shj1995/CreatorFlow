@@ -95,7 +95,7 @@ pnpm build:ext
 | `CREATORFLOW_EXTENSION_DIST` | 插件构建目录，账号配对页会显示这个路径，供在专属 Chrome 里加载插件 | 自动查找 `apps/extension/dist` |
 | `CREATORFLOW_SKIP_BROWSER_LAUNCH` | 设为 `1` 时不真正启动 Chrome（集成测试用） | 未设置 |
 
-`creatorflow-mcp` 的工作方式：桌面端或 `creatorflow-server` 在运行时，把请求转发给本地 HTTP 服务（界面会实时刷新）；都没运行时，直接读写本地 SQLite。
+`creatorflow-mcp` 默认优先转发给桌面端或 `creatorflow-server` 的 HTTP MCP 服务。直接读写 SQLite 时仍可管理作品，但无法使用 [B 站查询工具](API.md#b-站投稿话题与推荐标签)。这两个工具需要由同一个本机服务接收 MCP 请求并连接配对的 Chrome 扩展。
 
 ## 目录结构
 

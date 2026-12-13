@@ -153,6 +153,18 @@ describe("formatter", () => {
     expect(resolved.isOriginal).toBe(true);
   });
 
+  it.each([undefined, null, "ai_generated", "none"] as const)(
+    "passes through the optional Bilibili declaration %s independently of copyright",
+    (creationStatement) => {
+      const work = makeSampleWork();
+      work.platforms.bilibili.creationStatement = creationStatement;
+      const { extra } = resolvePlatformPayload(work, "bilibili");
+      expect(extra.creationStatement).toBe(creationStatement ?? undefined);
+      expect(extra.copyright).toBe(work.platforms.bilibili.copyright);
+      expect(resolvePlatformPayload(work, "douyin").extra).not.toHaveProperty("creationStatement");
+    },
+  );
+
   it("truncates long title safely for douyin and caps tags at 5", () => {
     const work = makeSampleWork();
     const resolved = resolvePlatformPayload(work, "douyin");

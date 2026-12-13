@@ -204,7 +204,7 @@ export function PublishingSection({
         <div className="rounded-xl border border-blue-500/20 bg-blue-500/10 px-3.5 py-2.5 flex items-start gap-2 text-[12px] text-blue-700 dark:text-blue-300">
           <Info className="h-4 w-4 shrink-0 mt-0.5" />
           <span>
-            无论采用并发发布还是错峰串行，队列与扩展均严格遵循「先上传视频 → 等待视频上传完成 → 自动填写资料」流程，避免上传未完导致封面、章节或标签被覆盖。
+            无论并发还是错峰，视频上传完成后都会填写或复核资料。B 站半自动终审任务可在上传期间预填标题、简介和标签。
           </span>
         </div>
       </section>
