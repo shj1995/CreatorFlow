@@ -75,7 +75,7 @@ export interface BilibiliConfig {
   /** Omit to keep the existing choice on update, or send null to clear it. */
   creationStatement?: "ai_generated" | "none" | null;
   reprintSource?: string;
-  /** Partition hierarchy, e.g. ["科技", "软件应用"] */
+  /** Bilibili partition, e.g. ["知识"]. The upload page has one level, so only the first entry is used. */
   category: string[];
   dynamicText?: string;
   collection?: string;
@@ -806,7 +806,7 @@ export function createDefaultWorkPlatforms(): WorkPlatforms {
   return {
     bilibili: {
       copyright: "original",
-      category: ["科技", "软件应用"],
+      category: ["科技"],
       allowReprint: false,
       allowRemix: false,
       noWatermark: false,

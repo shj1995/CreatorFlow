@@ -393,7 +393,7 @@ impl Database {
                         copyright: "original".to_string(),
                         creation_statement: None,
                         reprint_source: None,
-                        category: vec!["科技".to_string(), "数码".to_string()],
+                        category: vec!["科技".to_string()],
                         dynamic_text: Some("新片上线！把 Mac mini M4 剪辑 + 五平台自动填充的全流程完整录了一遍，记得点赞收藏防走丢～".to_string()),
                         collection: Some("创作者效率工具箱".to_string()),
                         allow_reprint: Some(false),
@@ -544,7 +544,7 @@ impl Database {
                         copyright: "original".to_string(),
                         creation_statement: None,
                         reprint_source: None,
-                        category: vec!["科技".to_string(), "软件应用".to_string()],
+                        category: vec!["科技".to_string()],
                         dynamic_text: Some("发片不再机械复制粘贴！分享我的本地多平台发布工作流～".to_string()),
                         collection: Some("创作者效率工具箱".to_string()),
                         allow_reprint: Some(false),
@@ -628,7 +628,7 @@ impl Database {
                 default_platforms: json!({
                     "bilibili": {
                         "copyright": "original",
-                        "category": ["科技", "数码"],
+                        "category": ["科技"],
                         "allowReprint": false,
                         "allowRemix": false,
                         "noWatermark": false,
@@ -677,7 +677,7 @@ impl Database {
                 default_platforms: json!({
                     "bilibili": {
                         "copyright": "original",
-                        "category": ["科技", "软件应用"],
+                        "category": ["科技"],
                         "enableChapters": true
                     },
                     "xiaohongshu": {

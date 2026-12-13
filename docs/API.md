@@ -76,7 +76,7 @@ type PlatformId = "bilibili" | "douyin" | "xiaohongshu" | "channels" | "kuaishou
       "copyright": "original",
       "creationStatement": null,
       "reprintSource": "",
-      "category": ["科技", "软件应用"],
+      "category": ["科技"],
       "dynamicText": "新视频上线啦，欢迎三连！",
       "collection": "效率工具合集",
       "allowReprint": false,

@@ -232,7 +232,7 @@ impl Default for BilibiliConfig {
             copyright: default_copyright(),
             creation_statement: None,
             reprint_source: None,
-            category: vec!["科技".to_string(), "软件应用".to_string()],
+            category: vec!["科技".to_string()],
             dynamic_text: None,
             collection: None,
             allow_reprint: Some(false),

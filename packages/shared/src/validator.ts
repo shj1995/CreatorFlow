@@ -296,12 +296,12 @@ export function validateWorkForPlatform(
         message: "B站选择「转载」类型时必须填写转载来源",
       });
     }
-    if (!cfg.category || cfg.category.length < 2) {
+    if (!cfg.category?.[0]?.trim()) {
       pushIssue(buckets, {
         code: "BILIBILI_CATEGORY_INCOMPLETE",
         field: "category",
         severity: "warning",
-        message: "B站投稿需要完整的一级与二级分区（如：科技 / 软件应用）",
+        message: "B站投稿需要选择分区（如：知识）",
       });
     }
   } else if (platform === "channels") {

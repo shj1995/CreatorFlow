@@ -698,12 +698,12 @@ pub fn validate_work_for_platform(work: &Work, platform: PlatformId) -> Validati
                 "B站选择「转载」类型时必须填写转载来源".into(),
             );
         }
-        if cfg.category.len() < 2 {
+        if cfg.category.first().map_or(true, |p| p.trim().is_empty()) {
             push(
                 "BILIBILI_CATEGORY_INCOMPLETE",
                 "category",
                 "warning",
-                "B站投稿需要完整的一级与二级分区（如：科技 / 软件应用）".into(),
+                "B站投稿需要选择分区（如：知识）".into(),
             );
         }
     } else if platform == PlatformId::Channels {
@@ -1751,7 +1751,7 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i32, String, Option<Valu
 
     prompt_text.push_str(
         "\n### 平台合规硬约束（必须 100% 满足 `validate_work` 零错误）：\n\
-         1. **B站 (`bilibili`)**：标题 ≤ 80 字，简介 ≤ 2000 字，标签 ≤ 10 个，必选完整一级+二级分区（如 `[\"科技\", \"软件应用\"]`），支持原生章节（`enableChapters: true`），推荐 16:9 横版封面，填写动态文案 `dynamicText`。\n\
+         1. **B站 (`bilibili`)**：标题 ≤ 80 字，简介 ≤ 2000 字，标签 ≤ 10 个，必选分区（如 `[\"知识\"]`，投稿页只有一级分区），支持原生章节（`enableChapters: true`），推荐 16:9 横版封面，填写动态文案 `dynamicText`。\n\
          2. **抖音 (`douyin`)**：标题 ≤ 30 字（写入 `platforms.douyin.titleOverride`），简介 ≤ 1000 字，精准标签 ≤ 5 个，支持原生章节（`enableChapters: true`）。\n\
          3. **小红书 (`xiaohongshu`)**：短标题严格 ≤ 20 字（写入 `platforms.xiaohongshu.titleOverride`），正文 ≤ 1000 字，标签 ≤ 10 个，**支持原生视频章节（`enableChapters: true`）**，推荐 3:4 竖版封面。\n\
          4. **微信视频号 (`channels`)**：短标题必须 **6-16 字**（写入 `platforms.channels.shortTitleOverride`），正文 ≤ 1000 字，标签 ≤ 10 个，原创时设置 `originalCategory`（如 `科技数码`、`知识`），支持 3:4 + 16:9 双封面。\n\
@@ -2197,6 +2197,32 @@ pub fn mcp_tools_catalog() -> Value {
 mod tests {
     use super::*;
     use crate::models::{WorkCommon, WorkPlatforms, WorkPublishStates, WorkStatus, DEFAULT_ACCOUNT_ID};
+
+    #[test]
+    fn test_bilibili_validation_accepts_a_single_partition() {
+        let mut work = Work {
+            id: "w-bili-partition".to_string(),
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
+            external_id: None,
+            status: WorkStatus::Ready,
+            common: WorkCommon::default(),
+            platforms: WorkPlatforms::default(),
+            publish_states: WorkPublishStates::default(),
+            notes: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let incomplete = |work: &Work| {
+            validate_work_for_platform(work, PlatformId::Bilibili)
+                .warnings
+                .iter()
+                .any(|w| w.code == "BILIBILI_CATEGORY_INCOMPLETE")
+        };
+        work.platforms.bilibili.category = vec!["知识".to_string()];
+        assert!(!incomplete(&work));
+        work.platforms.bilibili.category = vec![];
+        assert!(incomplete(&work));
+    }
 
     #[test]
     fn test_kuaishou_validation_enforces_max_4_tags() {

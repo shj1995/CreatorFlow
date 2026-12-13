@@ -474,55 +474,24 @@ export function TemplatesView({ onOpenWork }: TemplatesViewProps) {
 
               {activePlatTab === 'bilibili' && (
                 <div className="space-y-2.5">
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="cf-label">默认一级分区</label>
-                      <select
-                        value={editing.defaultPlatforms.bilibili?.category?.[0] ?? ''}
-                        onChange={(e) => {
-                          const p = e.target.value;
-                          const subs = BILIBILI_CATEGORIES[p] ?? [];
-                          patchDefaultPlatform('bilibili', {
-                            category: p ? [p, subs[0] ?? ''] : undefined,
-                          });
-                        }}
-                        className="cf-select w-full"
-                      >
-                        <option value="">不覆盖</option>
-                        {Object.keys(BILIBILI_CATEGORIES).map((k) => (
-                          <option key={k} value={k}>
-                            {k}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="cf-label">默认二级分区</label>
-                      <select
-                        value={editing.defaultPlatforms.bilibili?.category?.[1] ?? ''}
-                        onChange={(e) => {
-                          const p =
-                            editing.defaultPlatforms.bilibili?.category?.[0] ??
-                            '科技';
-                          patchDefaultPlatform('bilibili', {
-                            category: [p, e.target.value],
-                          });
-                        }}
-                        className="cf-select w-full"
-                      >
-                        <option value="">不覆盖</option>
-                        {(
-                          BILIBILI_CATEGORIES[
-                            editing.defaultPlatforms.bilibili?.category?.[0] ??
-                              '科技'
-                          ] ?? []
-                        ).map((sub) => (
-                          <option key={sub} value={sub}>
-                            {sub}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                  <div>
+                    <label htmlFor="template-bilibili-partition" className="cf-label">默认分区</label>
+                    <select
+                      id="template-bilibili-partition"
+                      value={editing.defaultPlatforms.bilibili?.category?.[0] ?? ''}
+                      onChange={(e) => {
+                        const p = e.target.value;
+                        patchDefaultPlatform('bilibili', { category: p ? [p] : undefined });
+                      }}
+                      className="cf-select w-full"
+                    >
+                      <option value="">不覆盖</option>
+                      {Object.keys(BILIBILI_CATEGORIES).map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>

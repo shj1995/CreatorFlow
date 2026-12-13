@@ -733,10 +733,9 @@ function BilibiliFields({
   onScrollToChapters?: () => void;
   onChange: (patch: Partial<BilibiliConfig>) => void;
 }) {
-  const primaries = Object.keys(BILIBILI_CATEGORIES);
-  const currentPrimary = config.category?.[0] ?? '科技';
-  const subList = BILIBILI_CATEGORIES[currentPrimary] ?? [];
-  const currentSecondary = config.category?.[1] ?? subList[0] ?? '';
+  // Bilibili's upload page now has a single partition list, so only the first entry is used.
+  const partitions = Object.keys(BILIBILI_CATEGORIES);
+  const currentPartition = config.category?.[0] ?? '科技';
 
   return (
     <div className="space-y-3">
@@ -822,42 +821,23 @@ function BilibiliFields({
         </select>
       </div>
 
-      {/* Two-level Category */}
-      <div className="grid grid-cols-2 gap-3">
-        <div>
-          <label className="cf-label">一级分区</label>
-          <select
-            value={primaries.includes(currentPrimary) ? currentPrimary : ''}
-            onChange={(e) => {
-              const p = e.target.value;
-              const subs = BILIBILI_CATEGORIES[p] ?? [];
-              onChange({ category: p ? [p, subs[0] ?? ''] : [] });
-            }}
-            className="cf-select w-full"
-          >
-            {primaries.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className="cf-label">二级分区</label>
-          <select
-            value={subList.includes(currentSecondary) ? currentSecondary : ''}
-            onChange={(e) =>
-              onChange({ category: [currentPrimary, e.target.value] })
-            }
-            className="cf-select w-full"
-          >
-            {subList.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
-        </div>
+      <div>
+        <label htmlFor="bilibili-partition" className="cf-label">分区</label>
+        <select
+          id="bilibili-partition"
+          value={currentPartition}
+          onChange={(e) => onChange({ category: [e.target.value] })}
+          className="cf-select w-full"
+        >
+          {!partitions.includes(currentPartition) && (
+            <option value={currentPartition}>{currentPartition}</option>
+          )}
+          {partitions.map((p) => (
+            <option key={p} value={p}>
+              {p}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* Title & Dynamic & Collection */}

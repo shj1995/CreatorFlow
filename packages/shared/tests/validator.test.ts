@@ -95,6 +95,17 @@ describe("validator", () => {
     expect(ks.errors.some((e) => e.code === "DESCRIPTION_EMPTY")).toBe(true);
   });
 
+  it("accepts a single Bilibili partition and warns only when none is chosen", () => {
+    const work = makeValidWork();
+    const codes = () => validateWorkForPlatform(work, "bilibili", fixedNow).warnings.map((w) => w.code);
+    work.platforms.bilibili.category = ["知识"];
+    expect(codes()).not.toContain("BILIBILI_CATEGORY_INCOMPLETE");
+    work.platforms.bilibili.category = [" "];
+    expect(codes()).toContain("BILIBILI_CATEGORY_INCOMPLETE");
+    work.platforms.bilibili.category = [];
+    expect(codes()).toContain("BILIBILI_CATEGORY_INCOMPLETE");
+  });
+
   it("catches past schedule time and warns on lead time too soon / too far", () => {
     const work = makeValidWork();
     work.common.scheduledAt = "2026-11-28T07:00:00.000Z";
