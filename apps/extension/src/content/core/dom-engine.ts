@@ -47,6 +47,27 @@ export interface SetRichTextOptions {
   append?: boolean;
 }
 
+/**
+ * How one tag was committed in dropdown mode:
+ * - "exact": clicked the suggestion whose topic name equals the tag
+ * - "candidate": no exact topic; clicked a suggestion whose name contains the tag
+ * - "first": no matching suggestion; clicked the first visible one (legacy behaviour)
+ * - "enter": no suggestion list found; pressed Enter
+ */
+export type SequentialTagCommit = "exact" | "candidate" | "first" | "enter";
+
+export interface SequentialTagResult {
+  tag: string;
+  commit: SequentialTagCommit;
+  /** Name of the suggestion that was clicked, when one was. */
+  pickedName?: string;
+  /**
+   * Whether a new committed-topic node (`committedTopicSelector`) appeared in the editor.
+   * `null` when no selector was given.
+   */
+  topicNodeAdded: boolean | null;
+}
+
 export interface InputSequentialTagsOptions {
   trigger?: "enter" | "space" | "dropdown";
   dropdownItemSelector?: string;
@@ -55,6 +76,19 @@ export interface InputSequentialTagsOptions {
   maxTags?: number;
   placement?: TagPlacement;
   root?: QueryRoot;
+  /**
+   * Dropdown mode only. When set, waits up to this many ms for the suggestion list to show the
+   * topic that was just typed and clicks THAT option, instead of clicking whatever list is
+   * visible after `delayMs` (the platform's topic search is async, so the visible list may
+   * still be the previous tag's or the generic hot list, and Enter on an empty list leaves a
+   * plain-text "#tag").
+   */
+  dropdownMatchTimeoutMs?: number;
+  /** Selector, inside a suggestion option, of the element holding the bare topic name. */
+  dropdownNameSelector?: string;
+  /** Selector of committed topic nodes inside the editor; used to verify each commit. */
+  committedTopicSelector?: string;
+  onTagResult?: (result: SequentialTagResult) => void;
 }
 
 export interface ClickByTextOptions {
@@ -1400,6 +1434,133 @@ function dispatchKey(el: Element, key: string, code: string, keyCode: number): v
   el.dispatchEvent(new KeyboardEvent("keyup", init));
 }
 
+/** A topic name followed only by its counter ("1.2亿次浏览", "356篇笔记", "1.2万"). */
+const TOPIC_COUNTER_SUFFIX =
+  /^\s*(?:[\d.,]+\s*[万亿wWkK]?\+?\s*(?:次|人|篇)?\s*)?(?:浏览|播放|阅读|讨论|参与|观看|热度|笔记)?\s*$/;
+
+/** Bare topic name of a suggestion option: no leading `#`, no `[话题]#` suffix. */
+function readSuggestionTopicName(option: HTMLElement, nameSelector?: string): string {
+  const nameEl = nameSelector ? option.querySelector<HTMLElement>(nameSelector) : null;
+  return normalizeText((nameEl ?? option).textContent)
+    .replace(/^#+\s*/, "")
+    .replace(/\s*\[话题\]\s*#?\s*$/, "")
+    .trim();
+}
+
+/**
+ * Ranks how well a suggestion's topic name matches `tag`:
+ * 3 = identical, 2 = identical plus a view/note counter, 1 = contains the tag, 0 = unrelated.
+ */
+function rankSuggestionName(name: string, tag: string): number {
+  const n = name.toLowerCase();
+  const t = tag.toLowerCase();
+  if (!n || !t) return 0;
+  if (n === t) return 3;
+  if (n.startsWith(t) && TOPIC_COUNTER_SUFFIX.test(name.slice(tag.length))) return 2;
+  if (n.includes(t)) return 1;
+  return 0;
+}
+
+/**
+ * Commits the tag that was just typed by clicking the suggestion for THAT tag.
+ *
+ * Topic search is async: right after typing, the visible list can still be the previous tag's
+ * results, the generic hot list, or nothing at all. Clicking it (or pressing Enter on an empty
+ * list) is what produces wrong topics or a plain-text "#tag". So this waits, up to `timeoutMs`,
+ * for an option named exactly like the tag; an option that merely contains the tag is accepted
+ * once the list has stopped changing. Only when neither shows up does it fall back to the
+ * legacy first-option / Enter commit, and the result says which path was taken.
+ */
+async function commitTagFromSuggestions(args: {
+  inputEl: HTMLElement;
+  tag: string;
+  isNative: boolean;
+  timeoutMs: number;
+  nameSelector?: string;
+  listVisibleOptions: () => HTMLElement[];
+  countTopicNodes: (() => number) | null;
+}): Promise<SequentialTagResult> {
+  const { inputEl, tag, isNative, nameSelector, listVisibleOptions, countTopicNodes } = args;
+  const timeoutMs = fastModeEnabled ? Math.min(80, args.timeoutMs) : args.timeoutMs;
+  const settleMs = fastModeEnabled ? 20 : 700;
+  const pollMs = fastModeEnabled ? 10 : 60;
+
+  type Pick = { el: HTMLElement; name: string; rank: number };
+  const pickBest = (options: HTMLElement[]): Pick | null => {
+    let best: Pick | null = null;
+    for (const el of options) {
+      const name = readSuggestionTopicName(el, nameSelector);
+      const rank = rankSuggestionName(name, tag);
+      if (rank > 0 && (!best || rank > best.rank)) best = { el, name, rank };
+      if (rank === 3) break;
+    }
+    return best;
+  };
+
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let best: Pick | null = null;
+  let listSignature = "";
+  let stableSince = 0;
+  for (;;) {
+    const options = listVisibleOptions();
+    best = pickBest(options);
+    if (best && best.rank >= 2) break;
+    if (best) {
+      const sig = options.map((o) => readSuggestionTopicName(o, nameSelector)).join("|");
+      if (sig !== listSignature) {
+        listSignature = sig;
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= settleMs) {
+        break;
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await sleep(pollMs);
+  }
+
+  const topicNodesBefore = countTopicNodes ? countTopicNodes() : 0;
+  let commit: SequentialTagCommit;
+  let pickedName: string | undefined;
+  if (best) {
+    best.el.click();
+    commit = best.rank >= 2 ? "exact" : "candidate";
+    pickedName = best.name;
+  } else {
+    const first = listVisibleOptions()[0];
+    if (first) {
+      first.click();
+      commit = "first";
+      pickedName = readSuggestionTopicName(first, nameSelector);
+    } else {
+      dispatchKey(inputEl, "Enter", "Enter", 13);
+      commit = "enter";
+    }
+  }
+
+  let topicNodeAdded: boolean | null = null;
+  if (countTopicNodes) {
+    const nodeDeadline = Date.now() + (fastModeEnabled ? 30 : 1200);
+    while (countTopicNodes() <= topicNodesBefore && Date.now() < nodeDeadline) {
+      await sleep(fastModeEnabled ? 10 : 50);
+    }
+    topicNodeAdded = countTopicNodes() > topicNodesBefore;
+  }
+
+  // Let the suggestion popup close so the next tag never sees this tag's list.
+  const closeDeadline = Date.now() + (fastModeEnabled ? 30 : 800);
+  while (listVisibleOptions().length > 0 && Date.now() < closeDeadline) {
+    await sleep(fastModeEnabled ? 10 : 50);
+  }
+
+  if (!isNative) {
+    if (commit === "enter") setRichTextValue(inputEl, " ", { append: true });
+    await humanDelay(30, 70);
+    moveCaretToEnd(inputEl);
+  }
+
+  return { tag, commit, pickedName, topicNodeAdded };
+}
+
 /**
  * Inputs tags/topics sequentially with jitter delay and Enter / Space / autocomplete dropdown trigger.
  * For contenteditable editors, guarantees tags are ALWAYS appended at the very END after any
@@ -1432,6 +1593,33 @@ export async function inputSequentialTags(
   const isNative = inputEl.tagName === "INPUT" || inputEl.tagName === "TEXTAREA";
   let added = 0;
   let startedFreshLine = false;
+
+  const dropdownSelectors = opts.dropdownItemSelector
+    ? [opts.dropdownItemSelector]
+    : [
+        '[role="option"]',
+        '[class*="topic-item"]',
+        '[class*="tag-item"]',
+        '[class*="suggest"] li',
+        '[class*="mention"] li',
+        '[class*="dropdown"] li',
+      ];
+  /** Visible suggestion options outside the editor, outermost matches only, in DOM order. */
+  const listVisibleOptions = (): HTMLElement[] => {
+    for (const sel of dropdownSelectors) {
+      const hits = queryAllDeep<HTMLElement>(sel, root).filter(
+        (el) => isElementVisible(el) && !inputEl.contains(el),
+      );
+      if (hits.length > 0) {
+        return hits.filter((h) => !hits.some((o) => o !== h && o.contains(h)));
+      }
+    }
+    return [];
+  };
+  const countTopicNodes = (): number =>
+    opts.committedTopicSelector
+      ? inputEl.querySelectorAll(opts.committedTopicSelector).length
+      : 0;
 
   // Before inserting the first tag into a contenteditable editor that already has description text,
   // move caret strictly to the END and create a clean separator (newline or space).
@@ -1482,26 +1670,19 @@ export async function inputSequentialTags(
 
     if (delayMs > 0) await sleep(delayMs);
 
-    if (trigger === "dropdown") {
-      const dropdownSelectors = opts.dropdownItemSelector
-        ? [opts.dropdownItemSelector]
-        : [
-            '[role="option"]',
-            '[class*="topic-item"]',
-            '[class*="tag-item"]',
-            '[class*="suggest"] li',
-            '[class*="mention"] li',
-            '[class*="dropdown"] li',
-          ];
-      const findExternalOption = (): HTMLElement | null => {
-        for (const sel of dropdownSelectors) {
-          const hit = queryAllDeep<HTMLElement>(sel, root).find(
-            (el) => isElementVisible(el) && !inputEl.contains(el),
-          );
-          if (hit) return hit;
-        }
-        return null;
-      };
+    if (trigger === "dropdown" && opts.dropdownMatchTimeoutMs !== undefined) {
+      const result = await commitTagFromSuggestions({
+        inputEl,
+        tag,
+        isNative,
+        timeoutMs: opts.dropdownMatchTimeoutMs,
+        nameSelector: opts.dropdownNameSelector,
+        listVisibleOptions,
+        countTopicNodes: opts.committedTopicSelector ? countTopicNodes : null,
+      });
+      opts.onTagResult?.(result);
+    } else if (trigger === "dropdown") {
+      const findExternalOption = (): HTMLElement | null => listVisibleOptions()[0] ?? null;
       let option = findExternalOption();
       if (!option) {
         const deadline = Date.now() + (fastModeEnabled ? 40 : 450);

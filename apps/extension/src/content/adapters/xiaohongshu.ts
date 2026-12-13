@@ -24,6 +24,7 @@ import {
   setRichTextValue,
   sleep,
   waitForElement,
+  type SequentialTagResult,
   type StepCallbackReturn,
 } from "../core/dom-engine";
 import {
@@ -55,6 +56,63 @@ const XHS_EDITOR_SELECTORS = [
   '.c-input_inner [contenteditable="true"]',
   '[contenteditable="true"]',
 ];
+
+/** Options of the `#` topic suggestion popup under the TipTap editor. */
+const XHS_TOPIC_OPTION_SELECTOR =
+  '#creator-editor-topic-container .item, .publish-topic-item, [class*="topic-item"], [class*="mention-item"], [role="option"], [class*="suggest"] li, [class*="dropdown"] li';
+/** Element inside an option holding the bare topic name (the rest is the view counter). */
+const XHS_TOPIC_OPTION_NAME_SELECTOR = '.name, [class*="name"], [class*="title"]';
+/**
+ * A committed topic is an inline atom node in the editor; ProseMirror renders every non-text
+ * leaf node with `contenteditable="false"`, while a plain-text "#tag" is only text.
+ */
+const XHS_COMMITTED_TOPIC_SELECTOR = '[contenteditable="false"], [data-topic], .tiptap-topic';
+
+/**
+ * Turns the per-tag commit results into the step status. Only reports a tag as "not a topic"
+ * when the topic-node check is known to work on this page (at least one tag produced a node),
+ * so a markup change on 小红书's side degrades to the old message instead of false alarms.
+ */
+function summarizeXhsTagResults(
+  added: number,
+  results: SequentialTagResult[],
+): { status: "success" | "warning"; message: string } {
+  const nodeCheckWorks = results.some((r) => r.topicNodeAdded === true);
+  const notTopic = nodeCheckWorks ? results.filter((r) => r.topicNodeAdded === false) : [];
+  const notTopicSet = new Set(notTopic);
+  const substituted = results.filter(
+    (r) => !notTopicSet.has(r) && (r.commit === "candidate" || r.commit === "first"),
+  );
+  const pressedEnter = results.filter((r) => !notTopicSet.has(r) && r.commit === "enter");
+
+  const issues: string[] = [];
+  if (notTopic.length > 0) {
+    issues.push(
+      `${notTopic.length} 个未转成话题（仍是纯文本，请手动删掉后重新选择）：${notTopic.map((r) => `#${r.tag}`).join(" ")}`,
+    );
+  }
+  if (substituted.length > 0) {
+    issues.push(
+      `未找到同名话题，已选相近话题：${substituted.map((r) => `#${r.tag}→#${r.pickedName ?? "?"}`).join(" ")}`,
+    );
+  }
+  if (pressedEnter.length > 0 && !nodeCheckWorks) {
+    issues.push(
+      `话题候选未出现，已按回车确认（请检查是否转成话题）：${pressedEnter.map((r) => `#${r.tag}`).join(" ")}`,
+    );
+  }
+
+  if (issues.length === 0) {
+    return {
+      status: "success",
+      message: `已依次添加 ${added} 个 #话题 标签${nodeCheckWorks ? "（均已确认转为话题）" : ""}`,
+    };
+  }
+  return {
+    status: "warning",
+    message: `已添加 ${added - notTopic.length}/${added} 个 #话题；${issues.join("；")}`,
+  };
+}
 
 function parseChapterTime(timeStr: string): { totalSecs: number; mm: string; ss: string } {
   const parts = timeStr
@@ -1448,19 +1506,24 @@ export const xiaohongshuAdapter: PlatformAdapter = {
         };
       }
 
+      const results: SequentialTagResult[] = [];
       const added = await inputSequentialTags(targetEl, resolved.tags, {
         trigger: "dropdown",
         prefixHash: true,
         maxTags: 10,
         placement: tagPlacement,
-        dropdownItemSelector:
-          '.publish-topic-item, [class*="topic-item"], [class*="mention-item"], [role="option"], [class*="suggest"] li, [class*="dropdown"] li',
+        dropdownItemSelector: XHS_TOPIC_OPTION_SELECTOR,
+        dropdownNameSelector: XHS_TOPIC_OPTION_NAME_SELECTOR,
+        // Wait for 小红书's topic search to return THIS tag before confirming (confirming on the
+        // previous / empty list is what left plain-text "#tag" fake topics).
+        dropdownMatchTimeoutMs: 3000,
+        committedTopicSelector: XHS_COMMITTED_TOPIC_SELECTOR,
+        onTagResult: (r) => results.push(r),
         root: doc,
       });
 
       return {
-        status: "success",
-        message: `已依次添加 ${added} 个 #话题 标签`,
+        ...summarizeXhsTagResults(added, results),
         selectorUsed,
       };
     });

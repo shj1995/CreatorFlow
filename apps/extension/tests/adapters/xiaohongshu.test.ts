@@ -191,6 +191,93 @@ describe("xiaohongshuAdapter", () => {
     expect(domStateInline.publishClicks).toBe(0);
   });
 
+  it("waits for the async topic search to return the typed tag before confirming, and reports tags that stayed plain text", async () => {
+    document.body.innerHTML = `
+      <div id="post-textarea" class="tiptap ProseMirror" contenteditable="true"><p><br class="ProseMirror-trailingBreak" /></p></div>
+      <div id="creator-editor-topic-container" style="display:none"></div>
+    `;
+    const editor = document.querySelector<HTMLElement>("#post-textarea")!;
+    const popup = document.querySelector<HTMLElement>("#creator-editor-topic-container")!;
+    const selected: string[] = [];
+
+    const commitTopic = (name: string) => {
+      selected.push(name);
+      const p = editor.querySelector("p:last-of-type") ?? editor;
+      const texts = Array.from(p.childNodes).filter((n) => n.nodeType === Node.TEXT_NODE);
+      const last = texts.reverse().find((n) => (n.textContent ?? "").includes("#"));
+      if (last) last.textContent = (last.textContent ?? "").slice(0, (last.textContent ?? "").lastIndexOf("#"));
+      const node = document.createElement("span");
+      node.setAttribute("contenteditable", "false");
+      node.className = "tiptap-topic";
+      node.textContent = `#${name}[话题]#`;
+      p.appendChild(node);
+      popup.style.display = "none";
+      popup.innerHTML = "";
+    };
+    const renderItems = (names: Array<[string, string]>) => {
+      popup.innerHTML = "";
+      for (const [name, num] of names) {
+        const item = document.createElement("div");
+        item.className = "item";
+        item.innerHTML = `<span class="name">#${name}</span><span class="num">${num}</span>`;
+        item.addEventListener("click", () => commitTopic(name));
+        popup.appendChild(item);
+      }
+      popup.style.display = "block";
+    };
+
+    // Like the live page: the generic hot list shows at once, the search RPC answers ~40ms later.
+    // "冷门话题" has no search hit (only the hot list), "无候选" never opens the popup at all.
+    let generation = 0;
+    editor.addEventListener("input", () => {
+      const m = (editor.textContent ?? "").match(/#([^\s#]*)$/);
+      const gen = ++generation;
+      if (!m || m[1] === "无候选") {
+        popup.style.display = "none";
+        return;
+      }
+      const query = m[1];
+      renderItems([["热门话题", "9.9亿次浏览"]]);
+      if (query === "冷门话题") return;
+      setTimeout(() => {
+        if (gen !== generation) return;
+        renderItems([
+          [`${query}知识点`, "3.1万次浏览"],
+          [query, "1.2亿次浏览"],
+        ]);
+      }, 40);
+    });
+
+    const work = createTestWork({
+      common: {
+        ...createTestWork().common,
+        description: "正文",
+        tags: ["高中地理", "必修一", "冷门话题", "无候选"],
+      },
+    });
+    const report = await xiaohongshuAdapter.fill({
+      work,
+      options: createFullFillOptions({
+        uploadCover: false,
+        fillTitle: false,
+        fillOriginal: false,
+        fillChapters: false,
+        fillExtra: false,
+        fillSchedule: false,
+      }),
+      doc: document,
+    });
+
+    // Never confirmed on the stale hot list while the search for the typed tag was pending
+    expect(selected).toEqual(["高中地理", "必修一", "热门话题"]);
+    const tagStep = report.steps.find((s) => s.step === "tags");
+    expect(tagStep?.status).toBe("warning");
+    expect(tagStep?.message).toContain("已添加 3/4 个 #话题");
+    expect(tagStep?.message).toContain("未转成话题");
+    expect(tagStep?.message).toContain("#无候选");
+    expect(tagStep?.message).toContain("#冷门话题→#热门话题");
+  });
+
   it("handles ALL real Xiaohongshu Original Declaration UI patterns (.d-switch hidden checkbox, 去声明 -> modal -> 声明原创, already declared idempotency, broken switch warning)", async () => {
     const work = createTestWork();
     const origOnlyOpts = createFullFillOptions({
