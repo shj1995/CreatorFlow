@@ -103,7 +103,7 @@ export function AboutSection({ onOpenLogs, onOpenApiDocs }: AboutSectionProps) {
                 CreatorFlow 创流
               </h3>
               <span className="rounded-full bg-accent-soft text-accent px-2 py-0.5 text-[11px] font-mono font-semibold">
-                v{health?.version ?? '0.2.0'}
+                v{health?.version ?? '0.2.1'}
               </span>
               <span className="rounded-full border border-line bg-subtle px-2 py-0.5 text-[10.5px] text-ink-muted">
                 Local-First · Rust + Tauri v2 + MCP

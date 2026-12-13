@@ -384,7 +384,7 @@ export class AccountRunnerController {
       const tab = await this.deps.inspectActiveTab();
       const manifestVersion =
         (typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.()?.version : undefined) ??
-        "0.2.0";
+        "0.2.1";
       this.ws.send(
         JSON.stringify({
           type,

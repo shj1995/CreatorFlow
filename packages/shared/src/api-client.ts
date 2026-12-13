@@ -610,7 +610,7 @@ export class CreatorFlowApiClient {
           capabilities: {},
           clientInfo: {
             name: "creatorflow-client",
-            version: "0.2.0",
+            version: "0.2.1",
           },
         },
       });

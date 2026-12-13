@@ -1,6 +1,6 @@
 [package]
 name = "creatorflow"
-version = "0.2.0"
+version = "0.2.1"
 description = "CreatorFlow (创流) — Local desktop studio & HTTP/WS API server for multi-platform Chinese video creators"
 authors = ["CreatorFlow Team"]
 license = "MIT"
